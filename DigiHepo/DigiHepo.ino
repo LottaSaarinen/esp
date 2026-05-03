@@ -1,0 +1,1040 @@
+#include <Arduino.h>
+#include <Preferences.h>
+#include "config.h"
+#include "log.h"
+#if USE_SD_MMC
+#include <SD_MMC.h>
+#endif
+
+#include "ble_hr.h"
+#include "gps.h"
+#include "lte.h"
+#include "utils.h"
+
+String deviceId;
+String serverURL = SERVER_URL;
+String activeHrId = "";
+String ownerUid = "";
+
+double lastLat = 0.0;
+double lastLon = 0.0;
+int lastBPM = 0;
+unsigned long lastSent = 0;
+unsigned long lastHrSent = 0;
+unsigned long lastDiagPrint = 0;
+unsigned long lastSendPendingDiag = 0;
+
+static unsigned long sendCounter = 0;
+static unsigned long sendCounterWindowStart = 0;
+unsigned long lastConfigRefresh = 0;
+unsigned long lastConfigAttempt = 0;
+unsigned long lastSendFailure = 0;
+unsigned long lastGpsBatchSent = 0;
+
+Preferences prefs;
+bool lteReady = false;
+unsigned long lastLteRetry = 0;
+
+static uint8_t consecutiveSendFailures = 0;
+static constexpr uint8_t MAX_CONSECUTIVE_SEND_FAILURES = 3;
+static bool timeSynced = false;
+static uint64_t epochBaseMs = 0;
+static unsigned long epochBaseMillis = 0;
+
+// Kevyt GPS-jitterisuodatin
+static bool gpsFilterInitialized = false;
+static double filteredLat = 0.0;
+static double filteredLon = 0.0;
+static constexpr double GPS_JITTER_FILTER_METERS = 4.0;
+static double pendingLat = 0.0;
+static double pendingLon = 0.0;
+static uint8_t pendingFixCount = 0;
+static constexpr double GPS_MOVE_CONFIRM_METERS = 45.0;
+static constexpr uint8_t GPS_MOVE_CONFIRM_COUNT = 2;
+static constexpr double GPS_FAST_MOVE_ACCEPT_METERS = 80.0;
+
+struct GpsTrackPoint {
+  double lat;
+  double lon;
+  unsigned long recordedAt;
+};
+
+static GpsTrackPoint gpsTrackBuffer[GPS_BATCH_MAX_POINTS];
+static size_t gpsTrackCount = 0;
+static bool gpsTrackOverflow = false;
+static bool lastKnownGpsValid = false;
+static double lastKnownLat = 0.0;
+static double lastKnownLon = 0.0;
+static unsigned long lastKnownGpsAt = 0;
+
+struct HrTrackPoint {
+  int bpm;
+  unsigned long recordedAt;
+};
+
+static HrTrackPoint hrTrackBuffer[HR_BATCH_MAX_POINTS];
+static size_t hrTrackCount = 0;
+static bool hrTrackOverflow = false;
+static int lastBufferedBpm = 0;
+static unsigned long lastHrBufferedAt = 0;
+
+static bool hasBufferedGpsTrack() {
+  return gpsTrackCount > 0;
+}
+
+static bool hasBufferedHrTrack() {
+  return hrTrackCount > 0;
+}
+
+static void clearGpsTrackBuffer() {
+  gpsTrackCount = 0;
+  gpsTrackOverflow = false;
+}
+
+static void clearHrTrackBuffer() {
+  hrTrackCount = 0;
+  hrTrackOverflow = false;
+}
+
+static bool getLatestBufferedGps(double &lat, double &lon) {
+  if (gpsTrackCount == 0) {
+    return false;
+  }
+
+  lat = gpsTrackBuffer[gpsTrackCount - 1].lat;
+  lon = gpsTrackBuffer[gpsTrackCount - 1].lon;
+  return true;
+}
+
+static void appendGpsTrackPoint(double lat, double lon) {
+  lastKnownGpsValid = true;
+  lastKnownLat = lat;
+  lastKnownLon = lon;
+  lastKnownGpsAt = millis();
+
+  if (gpsTrackCount > 0) {
+    const GpsTrackPoint &lastPoint = gpsTrackBuffer[gpsTrackCount - 1];
+    if (distanceMeters(lat, lon, lastPoint.lat, lastPoint.lon) < GPS_TRACK_POINT_MIN_METERS) {
+      gpsTrackBuffer[gpsTrackCount - 1].lat = lat;
+      gpsTrackBuffer[gpsTrackCount - 1].lon = lon;
+      gpsTrackBuffer[gpsTrackCount - 1].recordedAt = millis();
+      return;
+    }
+  }
+
+  if (gpsTrackCount < GPS_BATCH_MAX_POINTS) {
+    gpsTrackBuffer[gpsTrackCount].lat = lat;
+    gpsTrackBuffer[gpsTrackCount].lon = lon;
+    gpsTrackBuffer[gpsTrackCount].recordedAt = millis();
+    gpsTrackCount++;
+    return;
+  }
+
+  gpsTrackOverflow = true;
+  gpsTrackBuffer[gpsTrackCount - 1].lat = lat;
+  gpsTrackBuffer[gpsTrackCount - 1].lon = lon;
+  gpsTrackBuffer[gpsTrackCount - 1].recordedAt = millis();
+}
+
+static void appendHrTrackPoint(int bpm) {
+  if (bpm <= 0) {
+    return;
+  }
+
+  const unsigned long now = millis();
+  if (hrTrackCount > 0 &&
+      abs(bpm - lastBufferedBpm) <= HR_SAMPLE_CHANGE_THRESHOLD &&
+      now - lastHrBufferedAt < HR_SAMPLE_MIN_INTERVAL_MS) {
+    return;
+  }
+
+  if (hrTrackCount > 0 && abs(bpm - lastBufferedBpm) <= HR_SAMPLE_CHANGE_THRESHOLD) {
+    return;
+  }
+
+  lastBufferedBpm = bpm;
+  lastHrBufferedAt = now;
+
+  if (hrTrackCount < HR_BATCH_MAX_POINTS) {
+    hrTrackBuffer[hrTrackCount].bpm = bpm;
+    hrTrackBuffer[hrTrackCount].recordedAt = now;
+    hrTrackCount++;
+    return;
+  }
+
+  hrTrackOverflow = true;
+  hrTrackBuffer[hrTrackCount - 1].bpm = bpm;
+  hrTrackBuffer[hrTrackCount - 1].recordedAt = now;
+}
+
+static String buildGpsTrackJson() {
+  if (gpsTrackCount == 0) {
+    return "[]";
+  }
+
+  const unsigned long batchBaseTime = gpsTrackBuffer[0].recordedAt;
+  String json = "[";
+
+  for (size_t i = 0; i < gpsTrackCount; i++) {
+    if (i > 0) {
+      json += ",";
+    }
+
+    json += "{";
+    json += "\"latitude\":" + String(gpsTrackBuffer[i].lat, 6);
+    json += ",\"longitude\":" + String(gpsTrackBuffer[i].lon, 6);
+    json += ",\"offsetMs\":" + String(gpsTrackBuffer[i].recordedAt - batchBaseTime);
+    json += "}";
+  }
+
+  json += "]";
+  return json;
+}
+
+static String buildHrTrackJson() {
+  if (hrTrackCount == 0) {
+    return "[]";
+  }
+
+  const unsigned long batchBaseTime = hrTrackBuffer[0].recordedAt;
+  String json = "[";
+
+  for (size_t i = 0; i < hrTrackCount; i++) {
+    if (i > 0) {
+      json += ",";
+    }
+
+    json += "{";
+    json += "\"hr\":" + String(hrTrackBuffer[i].bpm);
+    json += ",\"offsetMs\":" + String(hrTrackBuffer[i].recordedAt - batchBaseTime);
+    json += "}";
+  }
+
+  json += "]";
+  return json;
+}
+
+static String uint64ToString(uint64_t value) {
+  char buffer[24];
+  snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(value));
+  return String(buffer);
+}
+
+static bool syncNetworkTime(const String &reason) {
+  uint64_t nowEpochMs = 0;
+  if (!getNetworkEpochMs(nowEpochMs)) {
+    LOGI("Network time sync failed: " + reason);
+    return false;
+  }
+
+  epochBaseMs = nowEpochMs;
+  epochBaseMillis = millis();
+  timeSynced = true;
+  LOGI("Network time synced: " + reason + " epochMs=" + uint64ToString(epochBaseMs));
+  return true;
+}
+
+static uint64_t sampleEpochMs(unsigned long recordedAt) {
+  const int32_t deltaMs = static_cast<int32_t>(recordedAt - epochBaseMillis);
+  if (deltaMs >= 0) {
+    return epochBaseMs + static_cast<uint64_t>(deltaMs);
+  }
+  return epochBaseMs - static_cast<uint64_t>(-deltaMs);
+}
+
+static String buildTelemetrySamplesJson() {
+  String json = "[";
+  bool first = true;
+  size_t gpsIndex = 0;
+  size_t hrIndex = 0;
+  bool addedLastKnownGps = false;
+
+  while (gpsIndex < gpsTrackCount || hrIndex < hrTrackCount ||
+         (gpsTrackCount == 0 && lastKnownGpsValid && !addedLastKnownGps)) {
+    const bool useGps = gpsIndex < gpsTrackCount &&
+                        (hrIndex >= hrTrackCount ||
+                         gpsTrackBuffer[gpsIndex].recordedAt <= hrTrackBuffer[hrIndex].recordedAt);
+    const bool useLastKnownGps = !useGps &&
+                                 hrIndex >= hrTrackCount &&
+                                 gpsTrackCount == 0 &&
+                                 lastKnownGpsValid &&
+                                 !addedLastKnownGps;
+
+    if (!first) {
+      json += ",";
+    }
+    first = false;
+
+    if (useGps) {
+      json += "{";
+      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(gpsTrackBuffer[gpsIndex].recordedAt));
+      json += ",\"latitude\":" + String(gpsTrackBuffer[gpsIndex].lat, 6);
+      json += ",\"longitude\":" + String(gpsTrackBuffer[gpsIndex].lon, 6);
+      json += "}";
+      gpsIndex++;
+    } else if (useLastKnownGps) {
+      json += "{";
+      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(lastKnownGpsAt));
+      json += ",\"latitude\":" + String(lastKnownLat, 6);
+      json += ",\"longitude\":" + String(lastKnownLon, 6);
+      json += "}";
+      addedLastKnownGps = true;
+    } else {
+      json += "{";
+      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(hrTrackBuffer[hrIndex].recordedAt));
+      json += ",\"hr\":" + String(hrTrackBuffer[hrIndex].bpm);
+      json += "}";
+      hrIndex++;
+    }
+  }
+
+  json += "]";
+  return json;
+}
+
+static String normalizedConfigValue(String value) {
+  value.trim();
+  if (value.length() == 0) {
+    return "";
+  }
+
+  String lowered = value;
+  lowered.toLowerCase();
+  if (lowered == "null" || lowered == "undefined") {
+    return "";
+  }
+
+  return value;
+}
+
+static bool isHrIdChar(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool isValidHrDeviceId(const String &value) {
+  if (value.length() == 8) {
+    for (size_t i = 0; i < value.length(); i++) {
+      if (!isHrIdChar(value.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (value.length() == 13 && value.startsWith("CL806-")) {
+    for (size_t i = 6; i < value.length(); i++) {
+      if (!isHrIdChar(value.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+static String normalizeHrDeviceId(String value) {
+  value = normalizedConfigValue(value);
+  value.toUpperCase();
+  if (value.startsWith("CL806") && !value.startsWith("CL806-") && value.length() == 12) {
+    value = "CL806-" + value.substring(5);
+  }
+  return isValidHrDeviceId(value) ? value : "";
+}
+
+static bool looksLikeDeviceConfigId(const String &value) {
+  return value.startsWith("deviceConfig_");
+}
+
+static bool configIdMatchesThisEsp(String configId) {
+  configId = normalizedConfigValue(configId);
+  return looksLikeDeviceConfigId(configId) &&
+         deviceId.length() > 0 &&
+         configId.endsWith("_" + deviceId);
+}
+
+static bool hasUsableConfigId(String configId) {
+  configId = normalizedConfigValue(configId);
+  return configIdMatchesThisEsp(configId);
+}
+
+static bool hasConfigIdentity(String ownerUidValue, String configIdValue) {
+  return normalizedConfigValue(ownerUidValue).length() > 0 && hasUsableConfigId(configIdValue);
+}
+
+static bool hasRuntimeConfig() {
+  const String configOwnerUid = normalizedConfigValue(ownerUid.length() > 0 ? ownerUid : prefs.getString("ownerUid", ""));
+  const String configId = normalizedConfigValue(prefs.getString("configId", ""));
+  const String hrId = normalizeHrDeviceId(activeHrId.length() > 0 ? activeHrId : prefs.getString("ESP_HR_DEVICE_ID", ""));
+  const String sessionId = normalizedConfigValue(prefs.getString("sessionId", ""));
+  return hasConfigIdentity(configOwnerUid, configId) &&
+         hrId.length() > 0 &&
+         sessionId.length() > 0;
+}
+
+static void clearRuntimeConfig(const String &reason) {
+  LOGI("Clearing runtime config: " + reason);
+  activeHrId = "";
+  currentBPM = 0;
+  clearGpsTrackBuffer();
+  clearHrTrackBuffer();
+  prefs.remove("ESP_HR_DEVICE_ID");
+  prefs.remove("configId");
+  prefs.remove("sessionId");
+  setHrDeviceId("");
+}
+
+static void initializeSD() {
+#if USE_SD_MMC
+  if (!SD_MMC.begin()) {
+    LOGI("SD init failed");
+    return;
+  }
+  LOGI("SD ready");
+#else
+  LOGI("SD disabled");
+#endif
+}
+
+static void saveDataToSD(const String &data) {
+#if USE_SD_MMC
+  File file = SD_MMC.open("/data.txt", FILE_APPEND);
+  if (!file) {
+    LOGI("SD write open failed");
+    return;
+  }
+  file.println(data);
+  file.close();
+#else
+  (void)data;
+#endif
+}
+
+static bool applyConfig(const String &json) {
+  if (json.length() == 0) {
+    LOGI("Empty config");
+    return false;
+  }
+
+  String hrId = normalizeHrDeviceId(jsonGetString(json, "ESP_HR_DEVICE_ID"));
+  if (hrId.length() == 0) {
+    hrId = normalizeHrDeviceId(jsonGetString(json, "hrDeviceId"));
+  }
+
+  const String sessionId = normalizedConfigValue(jsonGetString(json, "sessionId"));
+  String configId = normalizedConfigValue(jsonGetString(json, "configId"));
+  if (configId.length() == 0) {
+    const String responseDeviceId = normalizedConfigValue(jsonGetString(json, "deviceId"));
+    if (looksLikeDeviceConfigId(responseDeviceId)) {
+      configId = responseDeviceId;
+    }
+  }
+  const String responseEspDeviceId = normalizedConfigValue(jsonGetString(json, "espDeviceId"));
+  const String configServerURL = normalizedConfigValue(jsonGetString(json, "serverURL"));
+  const String configOwnerUid = normalizedConfigValue(jsonGetString(json, "ownerUid"));
+
+  if (responseEspDeviceId.length() == 0) {
+    clearRuntimeConfig("config response missing espDeviceId");
+    return false;
+  }
+
+  if (responseEspDeviceId != deviceId) {
+    LOGI("Ignoring config for different espDeviceId: " + responseEspDeviceId);
+    clearRuntimeConfig("config response espDeviceId mismatch");
+    prefs.remove("ownerUid");
+    return false;
+  }
+
+  if (!hasUsableConfigId(configId)) {
+    clearRuntimeConfig("config response missing valid configId");
+    return false;
+  }
+
+  if (configOwnerUid.length() == 0) {
+    clearRuntimeConfig("config response missing ownerUid");
+    return false;
+  }
+
+  if (sessionId.length() == 0) {
+    clearRuntimeConfig("config response missing sessionId");
+    return false;
+  }
+
+  if (hrId.length() == 0) {
+    clearRuntimeConfig("config response missing valid ESP_HR_DEVICE_ID");
+    return false;
+  }
+
+  if (configServerURL.length() == 0) {
+    clearRuntimeConfig("config response missing serverURL");
+    return false;
+  }
+
+  prefs.putString("ESP_HR_DEVICE_ID", hrId);
+  setHrDeviceId(hrId);
+  activeHrId = hrId;
+  LOGI("Active ESP_HR_DEVICE_ID: " + hrId);
+
+  prefs.putString("sessionId", sessionId);
+  prefs.putString("configId", configId);
+
+  serverURL = configServerURL;
+  serverURL.replace("addEspData", "telemetry");
+  prefs.putString("serverURL", serverURL);
+
+  ownerUid = configOwnerUid;
+  prefs.putString("ownerUid", configOwnerUid);
+
+  LOGI("Active serverURL: " + serverURL);
+  if (responseEspDeviceId.length() > 0) {
+    LOGI("Active espDeviceId: " + responseEspDeviceId);
+  }
+  if (sessionId.length() > 0) {
+    LOGI("Active sessionId: " + sessionId);
+  }
+  if (ownerUid.length() > 0) {
+    LOGI("Active ownerUid: " + ownerUid);
+  }
+  LOGI("[parsed config]");
+  LOGI("espDeviceId=" + deviceId);
+  LOGI("ESP_HR_DEVICE_ID=" + activeHrId);
+  LOGI("sessionId=" + prefs.getString("sessionId", ""));
+  LOGI("configId=" + prefs.getString("configId", ""));
+  LOGI("ownerUid=" + ownerUid);
+  LOGI("serverURL=" + serverURL);
+  return true;
+}
+
+static bool refreshConfig(const String &reason) {
+  if (!lteReady) {
+    LOGI("Skip config refresh, LTE not ready");
+    return false;
+  }
+
+  lastConfigAttempt = millis();
+  LOGI("Config refresh reason: " + reason);
+
+  String configOwnerUid = normalizedConfigValue(ownerUid);
+  if (configOwnerUid.length() == 0) {
+    configOwnerUid = normalizedConfigValue(prefs.getString("ownerUid", ""));
+    if (configOwnerUid.length() > 0) {
+      ownerUid = configOwnerUid;
+    }
+  }
+  LOGI("[getDeviceConfig request]");
+  LOGI("requestSource=espDeviceId");
+  LOGI("espDeviceId=" + deviceId);
+  LOGI("deviceId=" + deviceId);
+  LOGI("ownerUid=" + configOwnerUid);
+
+  String configJson = getConfig(deviceId, configOwnerUid, deviceId);
+
+  if (configJson.length() == 0) {
+    const String errorBody = getLastConfigErrorBody();
+    if (getLastConfigHttpCode() == 400 &&
+        (errorBody == "Missing ESP_HR_DEVICE_ID in config" ||
+         errorBody == "Missing espDeviceId in config")) {
+      clearRuntimeConfig(errorBody);
+    }
+    LOGI("Config refresh failed");
+    return false;
+  }
+
+  LOGI("Config response:");
+  LOGI(configJson);
+  if (!applyConfig(configJson)) {
+    LOGI("Config response rejected");
+    return false;
+  }
+  lastConfigRefresh = millis();
+  return true;
+}
+
+static bool isSendBackoffActive() {
+  if (lastSendFailure == 0) {
+    return false;
+  }
+  return (millis() - lastSendFailure) < SEND_FAILURE_BACKOFF_MS;
+}
+
+static unsigned long sendBackoffRemainingMs() {
+  if (lastSendFailure == 0) {
+    return 0;
+  }
+
+  const unsigned long elapsed = millis() - lastSendFailure;
+  if (elapsed >= SEND_FAILURE_BACKOFF_MS) {
+    return 0;
+  }
+  return SEND_FAILURE_BACKOFF_MS - elapsed;
+}
+
+static void forceLteReconnect(const String &reason) {
+  LOGI("Forcing LTE reconnect: " + reason);
+  lteOff();
+  lteReady = false;
+  lastLteRetry = millis();
+}
+
+static bool sendData(double lat, double lon, bool gpsOk) {
+  String hrId = normalizeHrDeviceId(activeHrId);
+  if (hrId.length() == 0) {
+    hrId = normalizeHrDeviceId(prefs.getString("ESP_HR_DEVICE_ID", ""));
+    if (hrId.length() > 0) {
+      activeHrId = hrId;
+    }
+  }
+
+  String sessionId = normalizedConfigValue(prefs.getString("sessionId", ""));
+  String configId = normalizedConfigValue(prefs.getString("configId", "default"));
+  String payloadOwnerUid = normalizedConfigValue(ownerUid);
+  if (payloadOwnerUid.length() == 0) {
+    payloadOwnerUid = normalizedConfigValue(prefs.getString("ownerUid", ""));
+    if (payloadOwnerUid.length() > 0) {
+      ownerUid = payloadOwnerUid;
+    }
+  }
+
+  const bool hasHr = (currentBPM > 0 && hrId.length() > 0);
+  const bool hasGpsTrack = hasBufferedGpsTrack();
+  const bool hasLastKnownGps = lastKnownGpsValid;
+  const bool hasGps = gpsOk || hasGpsTrack || hasLastKnownGps;
+  const bool hasHrTrack = hasBufferedHrTrack();
+  const bool hasSamples = hasHrTrack || hasGpsTrack || hasLastKnownGps;
+
+  if (!gpsOk && hasGpsTrack) {
+    getLatestBufferedGps(lat, lon);
+  } else if (!gpsOk && hasLastKnownGps) {
+    lat = lastKnownLat;
+    lon = lastKnownLon;
+  }
+
+  LOGI("sendData flags: hasHr=" + String(hasHr ? "1" : "0") +
+       " hasGps=" + String(hasGps ? "1" : "0") +
+       " hrSamples=" + String(hrTrackCount) +
+       " gpsSamples=" + String(gpsTrackCount) +
+       " bpm=" + String(currentBPM) +
+       " hrIdLen=" + String(hrId.length()));
+
+  if (!hasHr && !hasGps && !hasSamples) {
+    return false;
+  }
+
+  if (!timeSynced && !syncNetworkTime("pre-send")) {
+    LOGI("Telemetry send skipped: missing epoch timestamp");
+    return false;
+  }
+
+  if (!hasConfigIdentity(payloadOwnerUid, configId) || sessionId.length() == 0 || hrId.length() == 0) {
+    LOGI("Missing ownerUid/configId, refreshing config before send");
+    refreshConfig("pre-send-missing-config");
+
+    configId = normalizedConfigValue(prefs.getString("configId", "default"));
+    sessionId = normalizedConfigValue(prefs.getString("sessionId", ""));
+    hrId = normalizeHrDeviceId(activeHrId);
+    if (hrId.length() == 0) {
+      hrId = normalizeHrDeviceId(prefs.getString("ESP_HR_DEVICE_ID", ""));
+    }
+    if (hrId.length() > 0) {
+      activeHrId = hrId;
+    }
+    payloadOwnerUid = normalizedConfigValue(ownerUid);
+    if (payloadOwnerUid.length() == 0) {
+      payloadOwnerUid = normalizedConfigValue(prefs.getString("ownerUid", ""));
+      if (payloadOwnerUid.length() > 0) {
+        ownerUid = payloadOwnerUid;
+      }
+    }
+
+    if (!hasConfigIdentity(payloadOwnerUid, configId) || sessionId.length() == 0 || hrId.length() == 0) {
+      LOGI("Missing ownerUid/configId/sessionId/ESP_HR_DEVICE_ID, skipping send");
+      return false;
+    }
+  }
+
+  LOGI("[runtime sensor id]");
+  LOGI("espDeviceId=" + deviceId);
+  LOGI("ingest configId=" + configId);
+  LOGI("Using ESP_HR_DEVICE_ID=" + hrId);
+
+  String payload = "{";
+  payload += "\"userId\":\"" + payloadOwnerUid + "\"";
+  payload += ",\"deviceId\":\"" + configId + "\"";
+  payload += ",\"configId\":\"" + configId + "\"";
+  payload += ",\"sessionId\":\"" + sessionId + "\"";
+  payload += ",\"ownerUid\":\"" + payloadOwnerUid + "\"";
+  payload += ",\"samples\":" + buildTelemetrySamplesJson();
+
+  payload += "}";
+
+  LOGI("Sending payload: " + payload);
+
+  String response;
+  if (sendHTTP(payload, serverURL, &response)) {
+    LOGI("POST ok");
+    if (response.length() > 0) {
+      LOGI(response);
+    }
+
+    const String okValue = jsonGetString(response, "ok");
+    const String newSessionId = jsonGetString(response, "sessionId");
+    if (okValue == "true" && newSessionId.length() > 0) {
+      prefs.putString("sessionId", newSessionId);
+    }
+
+    saveDataToSD(payload);
+    lastSendFailure = 0;
+    consecutiveSendFailures = 0;
+    sendCounter++;
+    return true;
+  }
+
+  LOGI("POST failed");
+  const int postHttpCode = getLastPostHttpCode();
+  if (response.length() > 0) {
+    LOGI("POST error body: " + response);
+  }
+
+#if CONFIG_REFRESH_AFTER_SEND_FAIL
+  refreshConfig("post-failure");
+#endif
+
+  lastSendFailure = millis();
+
+  if (postHttpCode > 0) {
+    consecutiveSendFailures = 0;
+    LOGI("Backend responded HTTP " + String(postHttpCode) + ", keeping LTE connected");
+  } else {
+    if (consecutiveSendFailures < 255) {
+      consecutiveSendFailures++;
+    }
+
+    LOGI("Consecutive transport failures: " + String(consecutiveSendFailures));
+
+    if (consecutiveSendFailures >= MAX_CONSECUTIVE_SEND_FAILURES) {
+      consecutiveSendFailures = 0;
+      forceLteReconnect("max consecutive transport failures reached");
+    }
+  }
+
+  return false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  prefs.begin("polartracker", false);
+  initializeSD();
+
+  const uint64_t chip64 = ESP.getEfuseMac();
+  const uint32_t chipHi = static_cast<uint32_t>((chip64 >> 24) & 0xFFFFFFULL);
+  const uint32_t chipLo = static_cast<uint32_t>(chip64 & 0xFFFFFFULL);
+  char chipId[13];
+  snprintf(chipId, sizeof(chipId), "%06lX%06lX",
+           static_cast<unsigned long>(chipHi),
+           static_cast<unsigned long>(chipLo));
+  deviceId = String(chipId);
+  deviceId.toUpperCase();
+  while (deviceId.length() < 12) {
+    deviceId = "0" + deviceId;
+  }
+  prefs.putString("deviceId", deviceId);
+  LOGI("DeviceID: " + deviceId);
+  LOGI("espDeviceId=" + deviceId);
+  LOGI("REGISTER THIS DEVICE ID IN FRONTEND: " + deviceId);
+
+  serverURL = normalizedConfigValue(prefs.getString("serverURL", SERVER_URL));
+  if (serverURL.length() == 0) {
+    serverURL = SERVER_URL;
+  }
+  serverURL.replace("addEspData", "telemetry");
+  prefs.putString("serverURL", serverURL);
+
+  ownerUid = normalizedConfigValue(prefs.getString("ownerUid", ""));
+  if (ownerUid.length() == 0) {
+    prefs.remove("ownerUid");
+  }
+
+  const String storedConfigId = normalizedConfigValue(prefs.getString("configId", ""));
+  if (storedConfigId.length() == 0) {
+    prefs.remove("configId");
+  } else if (!configIdMatchesThisEsp(storedConfigId)) {
+    LOGI("Ignoring legacy or foreign configId: " + storedConfigId);
+    prefs.remove("configId");
+    prefs.remove("ownerUid");
+    prefs.remove("sessionId");
+    prefs.remove("ESP_HR_DEVICE_ID");
+  }
+
+  const String storedHrId = normalizeHrDeviceId(prefs.getString("ESP_HR_DEVICE_ID", ""));
+  if (storedHrId.length() > 0) {
+    activeHrId = storedHrId;
+    setHrDeviceId(activeHrId);
+    LOGI("HR sensor filter ID: " + activeHrId);
+    LOGI("[runtime sensor id]");
+    LOGI("Using ESP_HR_DEVICE_ID=" + activeHrId);
+  }
+
+  if (ownerUid.length() > 0) {
+    LOGI("Stored ownerUid: " + ownerUid);
+  }
+
+  lteReady = initLTE();
+  if (!lteReady) {
+    LOGI("LTE init failed");
+  } else {
+    syncNetworkTime("startup");
+    refreshConfig("startup");
+  }
+
+  if (!initBLE()) {
+    LOGI("Continuing without BLE heart rate");
+  }
+}
+
+void loop() {
+  if (!lteReady && millis() - lastLteRetry > LTE_RETRY_INTERVAL_MS) {
+    lastLteRetry = millis();
+    lteReady = initLTE();
+    if (lteReady) {
+      consecutiveSendFailures = 0;
+      lastSendFailure = 0;
+      syncNetworkTime("lte-reconnect");
+      refreshConfig("lte-reconnect");
+    }
+  }
+
+  const bool runtimeConfigReady = hasRuntimeConfig();
+
+  if (lteReady && !runtimeConfigReady &&
+      (lastConfigAttempt == 0 || millis() - lastConfigAttempt > CONFIG_BOOTSTRAP_RETRY_INTERVAL_MS)) {
+    refreshConfig("bootstrap-retry");
+  } else if (lteReady && runtimeConfigReady && millis() - lastConfigRefresh > CONFIG_REFRESH_INTERVAL) {
+    refreshConfig("periodic");
+  }
+
+  if (!hasRuntimeConfig()) {
+    currentBPM = 0;
+    clearGpsTrackBuffer();
+    clearHrTrackBuffer();
+    if (millis() - lastDiagPrint > 10000UL) {
+      lastDiagPrint = millis();
+      LOGI("Waiting for valid config, measurement paused");
+      LOGI("configId=" + prefs.getString("configId", ""));
+      LOGI("ownerUid=" + ownerUid);
+      LOGI("sessionId=" + prefs.getString("sessionId", ""));
+      LOGI("ESP_HR_DEVICE_ID=" + activeHrId);
+    }
+    delay(1000);
+    return;
+  }
+
+  scanBLE();
+
+  double lat = 0.0;
+  double lon = 0.0;
+  bool gpsOk = readGPS(lat, lon);
+
+  // GPS-jitterisuodatin:
+  // hyväksytään rauhalliset muutokset, mutta yksittäinen isompi hyppy ei heti muuta
+  // suodatettua sijaintia, jolloin turhat GPS-distance-triggerit vähenevät.
+  if (gpsOk) {
+    if (!gpsFilterInitialized) {
+      filteredLat = lat;
+      filteredLon = lon;
+      gpsFilterInitialized = true;
+      pendingFixCount = 0;
+    } else {
+      const double stepMeters = distanceMeters(lat, lon, filteredLat, filteredLon);
+      if (stepMeters <= GPS_JITTER_FILTER_METERS) {
+        filteredLat = lat;
+        filteredLon = lon;
+        pendingFixCount = 0;
+      } else if (stepMeters >= GPS_FAST_MOVE_ACCEPT_METERS) {
+        filteredLat = lat;
+        filteredLon = lon;
+        pendingLat = lat;
+        pendingLon = lon;
+        pendingFixCount = 0;
+        LOGI("GPS filter: accepted fast move");
+      } else {
+        // Isompi muutos hyväksytään vasta, kun useampi peräkkäinen mittaus
+        // tukee samaa uutta sijaintialuetta. Tämä estää sisätilojen jitteriä,
+        // mutta ei lukitse sijaintia pysyvästi vanhaan pisteeseen.
+        if (pendingFixCount == 0 ||
+            distanceMeters(lat, lon, pendingLat, pendingLon) > GPS_MOVE_CONFIRM_METERS) {
+          pendingLat = lat;
+          pendingLon = lon;
+          pendingFixCount = 1;
+        } else {
+          pendingLat = lat;
+          pendingLon = lon;
+          if (pendingFixCount < 255) {
+            pendingFixCount++;
+          }
+        }
+
+        if (pendingFixCount >= GPS_MOVE_CONFIRM_COUNT) {
+          filteredLat = pendingLat;
+          filteredLon = pendingLon;
+          pendingFixCount = 0;
+          LOGI("GPS filter: accepted confirmed move");
+        }
+      }
+    }
+
+    lat = filteredLat;
+    lon = filteredLon;
+    appendGpsTrackPoint(lat, lon);
+  }
+
+  if (currentBPM > 0) {
+    appendHrTrackPoint(currentBPM);
+  }
+
+  bool shouldSend = false;
+  bool eventTriggered = false;
+  bool heartbeatTriggered = false;
+
+  bool reasonGpsDistance = false;
+  bool reasonGpsBatchInterval = false;
+  bool reasonGpsBatchFull = false;
+  bool reasonFirstHr = false;
+  bool reasonHrChange = false;
+  bool reasonHrBatchFull = false;
+  bool reasonHrInterval = false;
+  bool reasonHeartbeat = false;
+
+  const bool hasMeasurement = gpsOk || currentBPM > 0 || hasBufferedHrTrack();
+
+  if (millis() - lastDiagPrint > 10000UL) {
+    lastDiagPrint = millis();
+
+    if (sendCounterWindowStart == 0) {
+      sendCounterWindowStart = millis();
+    }
+
+    if (millis() - sendCounterWindowStart > 3600000UL) {
+      LOGI("HTTP sends last hour: " + String(sendCounter));
+      sendCounter = 0;
+      sendCounterWindowStart = millis();
+    }
+
+    LOGI("Diag lte=" + String(lteReady ? "1" : "0") +
+         " gpsOk=" + String(gpsOk ? "1" : "0") +
+         " lat=" + String(lat, 6) +
+         " lon=" + String(lon, 6) +
+         " bpm=" + String(currentBPM));
+  }
+
+  if (gpsOk && distanceMeters(lat, lon, lastLat, lastLon) > GPS_IMMEDIATE_SEND_DISTANCE_METERS) {
+    shouldSend = true;
+    eventTriggered = true;
+    reasonGpsDistance = true;
+  }
+
+  if (gpsTrackOverflow) {
+    shouldSend = true;
+    reasonGpsBatchFull = true;
+  }
+
+  if (hrTrackOverflow) {
+    shouldSend = true;
+    reasonHrBatchFull = true;
+  }
+
+  if (lastBPM == 0 && currentBPM > 0) {
+    shouldSend = true;
+    eventTriggered = true;
+    reasonFirstHr = true;
+
+    // Estä "first HR value" -syyn toistuminen joka loopilla.
+  }
+
+  if (lastBPM > 0 && currentBPM > 0 &&
+      abs(currentBPM - lastBPM) >= BPM_CHANGE_THRESHOLD) {
+    shouldSend = true;
+    eventTriggered = true;
+    reasonHrChange = true;
+  }
+
+  if (currentBPM > 0 &&
+      (lastHrSent == 0 || millis() - lastHrSent >= HR_SEND_INTERVAL_MS)) {
+    shouldSend = true;
+    reasonHrInterval = true;
+  }
+
+  if (hasMeasurement) {
+    if (lastSent == 0 || millis() - lastSent > HEARTBEAT_INTERVAL) {
+      shouldSend = true;
+      heartbeatTriggered = true;
+      reasonHeartbeat = true;
+    }
+  }
+
+  if (shouldSend && !lteReady) {
+    if (millis() - lastSendPendingDiag > 10000UL) {
+      lastSendPendingDiag = millis();
+      LOGI("Send pending: LTE not ready");
+    }
+    shouldSend = false;
+  }
+
+  if (shouldSend && isSendBackoffActive()) {
+    shouldSend = false;
+    LOGI("Send suppressed: failure backoff active, retry in " + String(sendBackoffRemainingMs() / 1000UL) + "s");
+  }
+
+  if (shouldSend && lteReady) {
+    if (reasonGpsDistance) {
+      LOGI("Send reason: GPS distance threshold");
+    }
+    if (reasonGpsBatchInterval) {
+      LOGI("Send reason: GPS batch interval");
+    }
+    if (reasonGpsBatchFull) {
+      LOGI("Send reason: GPS batch buffer full");
+    }
+    if (reasonFirstHr) {
+      LOGI("Send reason: first HR value");
+    }
+    if (reasonHrChange) {
+      LOGI("Send reason: HR change >= threshold");
+    }
+    if (reasonHrBatchFull) {
+      LOGI("Send reason: HR batch buffer full");
+    }
+    if (reasonHrInterval) {
+      LOGI("Send reason: HR interval");
+    }
+    if (reasonHeartbeat) {
+      LOGI("Send reason: heartbeat");
+    }
+
+    const bool sent = sendData(lat, lon, gpsOk);
+    if (!sent) {
+      delay(1000);
+      return;
+    }
+
+    if (gpsOk || hasBufferedGpsTrack()) {
+      if (!gpsOk) {
+        getLatestBufferedGps(lat, lon);
+      }
+      lastLat = lat;
+      lastLon = lon;
+      lastGpsBatchSent = millis();
+      clearGpsTrackBuffer();
+    }
+
+    lastBPM = currentBPM;
+    lastSent = millis();
+    if (currentBPM > 0) {
+      lastHrSent = millis();
+    }
+    clearHrTrackBuffer();
+  }
+
+  delay(1000);
+}

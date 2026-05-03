@@ -1,0 +1,15 @@
+# Arduino build/cache
+build/
+*.elf
+*.bin
+*.map
+*.hex
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local secrets
+secrets.h

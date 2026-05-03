@@ -1,0 +1,259 @@
+Hyvä kysymys — tässä kohtaa mennään oikeasti siihen, missä erot “harrasteprojektin” ja Polar / Suunto tasoisten systeemien välillä syntyy: **mitä tallennetaan vs mitä lasketaan myöhemmin**.
+
+Puretaan tämä käytännön tasolle Firebase-ajattelulla 👇
+
+---
+
+# 🧠 1. ÄLÄ tallenna kaikkea raakadataa
+
+Suurin virhe:
+👉 tallennetaan jatkuva syke + RR-intervallit koko ajalta
+
+Se räjäyttää kustannukset.
+
+## ❌ Huono malli
+
+* syke 1 Hz (1 mittaus/s)
+* RR-intervallit koko yöltä
+
+→ helposti:
+
+* 8h uni = ~30 000 datapistettä / yö / user
+
+---
+
+## ✅ Parempi malli (mitä oikeasti tehdään)
+
+Tallenna **aggregaatit + snapshotit**
+
+### Leposyke (RHR)
+
+Tallenna vain:
+
+```json
+{
+  "date": "2026-04-05",
+  "resting_hr": 52,
+  "source": "sleep_window",
+  "confidence": 0.92
+}
+```
+
+👉 EI koko sykekäyrää
+
+---
+
+### HRV (esim. RMSSD)
+
+Tallenna:
+
+```json
+{
+  "date": "2026-04-05",
+  "hrv_rmssd": 68,
+  "measurement_window": "night",
+  "duration_min": 5,
+  "confidence": 0.88
+}
+```
+
+👉 ei kaikkia RR-intervalleja
+
+---
+
+# ⏱️ 2. Kuinka usein data kerätään?
+
+## Leposyke
+
+* lasketaan yleensä:
+
+  * yön aikana
+  * tai alin 5–10 min keskiarvo
+
+👉 tallennus: **1x per päivä**
+
+---
+
+## HRV
+
+Vaihtoehdot:
+
+### A) Nightly (kuten Polar)
+
+* 3–5 min “paras” jakso unesta
+* tallennus: **1x per päivä**
+
+### B) Spot-mittaus
+
+* user trigger (aamulla)
+* tallennus: event-pohjainen
+
+### C) Continuous (harvinainen)
+
+* EI kannata Firebase-kustannusten takia
+
+---
+
+# 📦 3. Miten paketoida data (tärkein kohta)
+
+## 🔥 Paras käytäntö: “daily document”
+
+Firestore-esimerkki:
+
+```
+users/{userId}/daily_metrics/{date}
+```
+
+```json
+{
+  "resting_hr": 52,
+  "hrv_rmssd": 68,
+  "hrv_sdnn": 120,
+  "sleep_duration_min": 430,
+  "readiness_score": 78,
+  "updated_at": 1712275200
+}
+```
+
+👉 yksi dokumentti / päivä / user
+
+### Hyödyt:
+
+* 🔥 erittäin halpa (1 write / päivä)
+* 🔥 nopea hakea
+* 🔥 helppo analysoida
+
+---
+
+## 📊 Treenit erikseen
+
+```
+users/{userId}/workouts/{workoutId}
+```
+
+```json
+{
+  "duration_sec": 3600,
+  "avg_hr": 145,
+  "max_hr": 178,
+  "calories": 620,
+  "hr_zones": [120, 300, 900, 600, 60]
+}
+```
+
+👉 ei sekuntidataa, vaan aggregaatit
+
+---
+
+# 🧮 4. Missä laskenta tehdään?
+
+## 🔥 Suositus:
+
+* laitteessa TAI puhelimessa
+* EI pilvessä
+
+👉 sama malli kuin Polar Flow / Suunto App
+
+### Miksi?
+
+* säästät:
+
+  * compute
+  * storage
+  * network
+
+---
+
+# 💸 5. Firebase-kustannusten minimointi
+
+## Tee näin:
+
+### 1. Batch write kerran päivässä
+
+* älä streamaa dataa reaaliajassa
+
+---
+
+### 2. Vältä tätä:
+
+* ❌ 1 write per sekunti
+* ❌ raw RR data pilveen
+
+---
+
+### 3. Käytä compressointia jos pakko
+
+Jos haluat säilyttää enemmän dataa:
+
+```json
+{
+  "hr_samples": "base64_encoded_blob"
+}
+```
+
+TAI:
+
+* delta encoding
+* downsampling (1Hz → 0.1Hz)
+
+---
+
+### 4. TTL / data retention
+
+* raakadata:
+
+  * säilytä 7–30 päivää
+* aggregaatit:
+
+  * säilytä ikuisesti
+
+---
+
+# 🧠 6. Miten isot tekee (realistinen malli)
+
+Polar:
+
+* tallentaa:
+
+  * nightly HRV
+  * RHR
+* EI kaikkea raw dataa pitkään
+
+Suunto:
+
+* vielä enemmän aggregoitu
+* fokus treeneissä, ei jatkuvassa biosignaalissa
+
+---
+
+# ⚖️ Paras arkkitehtuuri (yksinkertainen)
+
+👉 laite → puhelin → laskenta → Firebase
+
+Tallennat:
+
+* daily metrics (1 doc)
+* workouts (1 doc / treeni)
+
+Et tallenna:
+
+* jatkuvaa sykettä
+* RR streamia
+
+---
+
+# 🚀 TL;DR
+
+Jos haluat halvan ja skaalautuvan:
+
+* ✅ 1 dokumentti / päivä / user
+* ✅ HRV + RHR valmiiksi laskettuna
+* ✅ ei raw dataa pilveen
+* ✅ laskenta clientissa
+* ❌ ei sekuntitason dataa
+
+---
+
+Jos haluat, voin:
+👉 piirtää sulle **täyden Firestore skeeman (collections + indexes)**
+👉 tai näyttää **koodiesimerkin HRV (RMSSD) laskemisesta RR-datasta**
