@@ -3,20 +3,28 @@
 
 #include "secrets.h"
 
-#define SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/telemetry"
-#define LEGACY_SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/addEspData"
+#ifndef ESP_API_KEY
+#ifdef API_KEY
+#define ESP_API_KEY API_KEY
+#else
+#define ESP_API_KEY ""
+#endif
+#endif
+
+#define SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/addEspData"
+#define LEGACY_SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/telemetry"
 #define CONFIG_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/getDeviceConfig"
 
 // GPS liike metriä ennen kuin lähetetään uusi datapaketti.
 #define DISTANCE_THRESHOLD 20.0
 
-#define GPS_TRACK_POINT_MIN_METERS 5.0
-#define GPS_BATCH_SEND_INTERVAL_MS 30000UL
-#define GPS_BATCH_MAX_POINTS 20
+#define GPS_TRACK_POINT_MIN_METERS 10.0
+#define GPS_BATCH_SEND_INTERVAL_MS 300000UL
+#define GPS_BATCH_MAX_POINTS 120
 #define GPS_IMMEDIATE_SEND_DISTANCE_METERS 20.0
-#define HR_BATCH_MAX_POINTS 20
-#define HR_SAMPLE_MIN_INTERVAL_MS 5000UL
-#define HR_SEND_INTERVAL_MS 900000UL
+#define HR_BATCH_MAX_POINTS 40
+#define HR_SAMPLE_MIN_INTERVAL_MS 10000UL
+#define HR_SEND_INTERVAL_MS 300000UL
 #define HR_SAMPLE_CHANGE_THRESHOLD 3
 
 // Syke nousu joka laukaisee datapaketin.Rice ylös change muutos
@@ -36,9 +44,7 @@
 // 600000 ms = 10 min
 //15min 900000
 //30 min 1800000
-//#define HEARTBEAT_INTERVAL 1800000UL
-//1h
-#define HEARTBEAT_INTERVAL 3600000UL
+#define HEARTBEAT_INTERVAL 1800000UL
 
 // Syke lähetetään vähintään tällä välillä, vaikka BPM ei muuttuisi paljon.
 
@@ -56,12 +62,12 @@
 
 // Jos mitään dataa ei ole, keepalive tämän ajan välein.
 // 30000 ms = 30 s
-#define NO_DATA_KEEPALIVE_INTERVAL 3600000UL
+#define NO_DATA_KEEPALIVE_INTERVAL 1800000UL
 //600000UL
 
 // Kuinka usein haetaan uusi konfiguraatio palvelimelta.
-// 600000 ms = 10 min
-#define CONFIG_REFRESH_INTERVAL 60000UL
+// 86400000 ms = 24 h
+#define CONFIG_REFRESH_INTERVAL 86400000UL
 #define CONFIG_BOOTSTRAP_RETRY_INTERVAL_MS 8000UL
 
 #define BLE_SCAN_TIME_MS 5000UL
@@ -90,7 +96,7 @@
 // Uudet retry/backoff-määrittelyt
 #define SEND_FAILURE_BACKOFF_MS 30000UL
 #define LTE_RETRY_INTERVAL_MS 15000UL
-#define CONFIG_REFRESH_AFTER_SEND_FAIL 30000UL
+#define CONFIG_REFRESH_AFTER_SEND_FAIL 300000UL
 
 // HTTP-vastauksen enimmäislukumäärä tavuina
 #define HTTP_MAX_READ_BYTES 2048

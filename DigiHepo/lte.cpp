@@ -259,7 +259,7 @@ static void setHttpAuthHeaderIfSupported() {
     return;
   }
 
-  const String authHeader = "Authorization: Bearer " + String(API_KEY);
+  const String authHeader = "x-api-key: " + String(ESP_API_KEY);
   if (!runATQuiet("AT+HTTPPARA=\"USERDATA\",\"" + authHeader + "\"", "OK", 5000)) {
     LOGI("HTTP USERDATA auth header not supported, continuing without header");
     return;
@@ -489,7 +489,7 @@ bool getNetworkEpochMs(uint64_t &epochMs) {
   const int minute = stamp.substring(12, 14).toInt();
   const int second = stamp.substring(15, 17).toInt();
 
-  if (yy < 23 || month < 1 || month > 12 || day < 1 || day > 31 ||
+  if (yy < 23 || yy > 40 || month < 1 || month > 12 || day < 1 || day > 31 ||
       hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
     LOGI("Network time not set: " + stamp);
     return false;
@@ -524,6 +524,8 @@ bool getNetworkEpochMs(uint64_t &epochMs) {
 
 bool sendHTTP(const String &payload, const String &serverURL, String *responseBody) {
   gLastPostHttpCode = 0;
+
+  LOGI("POST URL: " + serverURL);
 
   if (!gBearerReady && !setupBearer()) {
     return false;

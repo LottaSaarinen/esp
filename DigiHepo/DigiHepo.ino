@@ -23,6 +23,7 @@ unsigned long lastSent = 0;
 unsigned long lastHrSent = 0;
 unsigned long lastDiagPrint = 0;
 unsigned long lastSendPendingDiag = 0;
+unsigned long lastNoSendDiag = 0;
 
 static unsigned long sendCounter = 0;
 static unsigned long sendCounterWindowStart = 0;
@@ -40,6 +41,8 @@ static constexpr uint8_t MAX_CONSECUTIVE_SEND_FAILURES = 3;
 static bool timeSynced = false;
 static uint64_t epochBaseMs = 0;
 static unsigned long epochBaseMillis = 0;
+static constexpr uint64_t MIN_VALID_EPOCH_MS = 1700000000000ULL;  // 2023-11-14T22:13:20Z
+static constexpr uint64_t MAX_VALID_EPOCH_MS = 2208988800000ULL;  // 2040-01-01T00:00:00Z
 
 // Kevyt GPS-jitterisuodatin
 static bool gpsFilterInitialized = false;
@@ -148,10 +151,6 @@ static void appendHrTrackPoint(int bpm) {
     return;
   }
 
-  if (hrTrackCount > 0 && abs(bpm - lastBufferedBpm) <= HR_SAMPLE_CHANGE_THRESHOLD) {
-    return;
-  }
-
   lastBufferedBpm = bpm;
   lastHrBufferedAt = now;
 
@@ -206,6 +205,7 @@ static String buildHrTrackJson() {
 
     json += "{";
     json += "\"hr\":" + String(hrTrackBuffer[i].bpm);
+    json += ",\"bpm\":" + String(hrTrackBuffer[i].bpm);
     json += ",\"offsetMs\":" + String(hrTrackBuffer[i].recordedAt - batchBaseTime);
     json += "}";
   }
@@ -220,10 +220,20 @@ static String uint64ToString(uint64_t value) {
   return String(buffer);
 }
 
+static bool isValidEpochMs(uint64_t value) {
+  return value >= MIN_VALID_EPOCH_MS && value <= MAX_VALID_EPOCH_MS;
+}
+
 static bool syncNetworkTime(const String &reason) {
   uint64_t nowEpochMs = 0;
   if (!getNetworkEpochMs(nowEpochMs)) {
     LOGI("Network time sync failed: " + reason);
+    return false;
+  }
+
+  if (!isValidEpochMs(nowEpochMs)) {
+    LOGI("Network time rejected: " + reason + " epochMs=" + uint64ToString(nowEpochMs));
+    timeSynced = false;
     return false;
   }
 
@@ -235,11 +245,53 @@ static bool syncNetworkTime(const String &reason) {
 }
 
 static uint64_t sampleEpochMs(unsigned long recordedAt) {
+  if (!isValidEpochMs(epochBaseMs)) {
+    LOGI("Invalid epoch base while building sample: " + uint64ToString(epochBaseMs));
+    return 0;
+  }
+
   const int32_t deltaMs = static_cast<int32_t>(recordedAt - epochBaseMillis);
   if (deltaMs >= 0) {
     return epochBaseMs + static_cast<uint64_t>(deltaMs);
   }
   return epochBaseMs - static_cast<uint64_t>(-deltaMs);
+}
+
+static bool hasValidTelemetryClock() {
+  return timeSynced && isValidEpochMs(epochBaseMs);
+}
+
+static bool ensureTelemetryClock(const String &reason) {
+  if (hasValidTelemetryClock()) {
+    return true;
+  }
+
+  timeSynced = false;
+  return syncNetworkTime(reason);
+}
+
+static bool telemetrySamplesHaveValidTimestamps() {
+  for (size_t i = 0; i < gpsTrackCount; i++) {
+    if (!isValidEpochMs(sampleEpochMs(gpsTrackBuffer[i].recordedAt))) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < hrTrackCount; i++) {
+    if (!isValidEpochMs(sampleEpochMs(hrTrackBuffer[i].recordedAt))) {
+      return false;
+    }
+  }
+
+  if (gpsTrackCount == 0 && lastKnownGpsValid && !isValidEpochMs(sampleEpochMs(lastKnownGpsAt))) {
+    return false;
+  }
+
+  return true;
+}
+
+static uint64_t currentEpochMs() {
+  return sampleEpochMs(millis());
 }
 
 static String buildTelemetrySamplesJson() {
@@ -283,6 +335,7 @@ static String buildTelemetrySamplesJson() {
       json += "{";
       json += "\"timestamp\":" + uint64ToString(sampleEpochMs(hrTrackBuffer[hrIndex].recordedAt));
       json += ",\"hr\":" + String(hrTrackBuffer[hrIndex].bpm);
+      json += ",\"bpm\":" + String(hrTrackBuffer[hrIndex].bpm);
       json += "}";
       hrIndex++;
     }
@@ -305,6 +358,11 @@ static String normalizedConfigValue(String value) {
   }
 
   return value;
+}
+
+static String normalizeServerURL(String url) {
+  (void)url;
+  return SERVER_URL;
 }
 
 static bool isHrIdChar(char c) {
@@ -366,10 +424,8 @@ static bool hasRuntimeConfig() {
   const String configOwnerUid = normalizedConfigValue(ownerUid.length() > 0 ? ownerUid : prefs.getString("ownerUid", ""));
   const String configId = normalizedConfigValue(prefs.getString("configId", ""));
   const String hrId = normalizeHrDeviceId(activeHrId.length() > 0 ? activeHrId : prefs.getString("ESP_HR_DEVICE_ID", ""));
-  const String sessionId = normalizedConfigValue(prefs.getString("sessionId", ""));
   return hasConfigIdentity(configOwnerUid, configId) &&
-         hrId.length() > 0 &&
-         sessionId.length() > 0;
+         hrId.length() > 0;
 }
 
 static void clearRuntimeConfig(const String &reason) {
@@ -455,18 +511,8 @@ static bool applyConfig(const String &json) {
     return false;
   }
 
-  if (sessionId.length() == 0) {
-    clearRuntimeConfig("config response missing sessionId");
-    return false;
-  }
-
   if (hrId.length() == 0) {
     clearRuntimeConfig("config response missing valid ESP_HR_DEVICE_ID");
-    return false;
-  }
-
-  if (configServerURL.length() == 0) {
-    clearRuntimeConfig("config response missing serverURL");
     return false;
   }
 
@@ -475,11 +521,14 @@ static bool applyConfig(const String &json) {
   activeHrId = hrId;
   LOGI("Active ESP_HR_DEVICE_ID: " + hrId);
 
-  prefs.putString("sessionId", sessionId);
+  if (sessionId.length() > 0) {
+    prefs.putString("sessionId", sessionId);
+  } else {
+    prefs.remove("sessionId");
+  }
   prefs.putString("configId", configId);
 
-  serverURL = configServerURL;
-  serverURL.replace("addEspData", "telemetry");
+  serverURL = normalizeServerURL(configServerURL);
   prefs.putString("serverURL", serverURL);
 
   ownerUid = configOwnerUid;
@@ -620,12 +669,25 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     return false;
   }
 
-  if (!timeSynced && !syncNetworkTime("pre-send")) {
+  if (!ensureTelemetryClock("pre-send")) {
     LOGI("Telemetry send skipped: missing epoch timestamp");
     return false;
   }
 
-  if (!hasConfigIdentity(payloadOwnerUid, configId) || sessionId.length() == 0 || hrId.length() == 0) {
+  if (!telemetrySamplesHaveValidTimestamps()) {
+    LOGI("Telemetry send skipped: invalid sample timestamp");
+    timeSynced = false;
+    return false;
+  }
+
+  const uint64_t packetTimestamp = currentEpochMs();
+  if (!isValidEpochMs(packetTimestamp)) {
+    LOGI("Telemetry send skipped: invalid packet timestamp " + uint64ToString(packetTimestamp));
+    timeSynced = false;
+    return false;
+  }
+
+  if (!hasConfigIdentity(payloadOwnerUid, configId) || hrId.length() == 0) {
     LOGI("Missing ownerUid/configId, refreshing config before send");
     refreshConfig("pre-send-missing-config");
 
@@ -646,8 +708,8 @@ static bool sendData(double lat, double lon, bool gpsOk) {
       }
     }
 
-    if (!hasConfigIdentity(payloadOwnerUid, configId) || sessionId.length() == 0 || hrId.length() == 0) {
-      LOGI("Missing ownerUid/configId/sessionId/ESP_HR_DEVICE_ID, skipping send");
+    if (!hasConfigIdentity(payloadOwnerUid, configId) || hrId.length() == 0) {
+      LOGI("Missing ownerUid/configId/ESP_HR_DEVICE_ID, skipping send");
       return false;
     }
   }
@@ -661,8 +723,19 @@ static bool sendData(double lat, double lon, bool gpsOk) {
   payload += "\"userId\":\"" + payloadOwnerUid + "\"";
   payload += ",\"deviceId\":\"" + configId + "\"";
   payload += ",\"configId\":\"" + configId + "\"";
-  payload += ",\"sessionId\":\"" + sessionId + "\"";
+  payload += ",\"timestamp\":" + uint64ToString(packetTimestamp);
+  if (sessionId.length() > 0) {
+    payload += ",\"sessionId\":\"" + sessionId + "\"";
+  }
   payload += ",\"ownerUid\":\"" + payloadOwnerUid + "\"";
+  if (hasHr) {
+    payload += ",\"hr\":" + String(currentBPM);
+    payload += ",\"bpm\":" + String(currentBPM);
+  }
+  if (gpsOk || hasGpsTrack || hasLastKnownGps) {
+    payload += ",\"latitude\":" + String(lat, 6);
+    payload += ",\"longitude\":" + String(lon, 6);
+  }
   payload += ",\"samples\":" + buildTelemetrySamplesJson();
 
   payload += "}";
@@ -695,9 +768,11 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     LOGI("POST error body: " + response);
   }
 
-#if CONFIG_REFRESH_AFTER_SEND_FAIL
-  refreshConfig("post-failure");
-#endif
+  if (millis() - lastConfigAttempt >= CONFIG_REFRESH_AFTER_SEND_FAIL) {
+    refreshConfig("post-failure");
+  } else {
+    LOGI("Config refresh skipped after post failure: retry interval active");
+  }
 
   lastSendFailure = millis();
 
@@ -744,11 +819,7 @@ void setup() {
   LOGI("espDeviceId=" + deviceId);
   LOGI("REGISTER THIS DEVICE ID IN FRONTEND: " + deviceId);
 
-  serverURL = normalizedConfigValue(prefs.getString("serverURL", SERVER_URL));
-  if (serverURL.length() == 0) {
-    serverURL = SERVER_URL;
-  }
-  serverURL.replace("addEspData", "telemetry");
+  serverURL = normalizeServerURL(prefs.getString("serverURL", SERVER_URL));
   prefs.putString("serverURL", serverURL);
 
   ownerUid = normalizedConfigValue(prefs.getString("ownerUid", ""));
@@ -907,6 +978,7 @@ void loop() {
   bool reasonHeartbeat = false;
 
   const bool hasMeasurement = gpsOk || currentBPM > 0 || hasBufferedHrTrack();
+  const bool activeBatchDue = lastSent == 0 || millis() - lastSent >= GPS_BATCH_SEND_INTERVAL_MS;
 
   if (millis() - lastDiagPrint > 10000UL) {
     lastDiagPrint = millis();
@@ -928,10 +1000,16 @@ void loop() {
          " bpm=" + String(currentBPM));
   }
 
-  if (gpsOk && distanceMeters(lat, lon, lastLat, lastLon) > GPS_IMMEDIATE_SEND_DISTANCE_METERS) {
+  if (activeBatchDue && gpsOk && distanceMeters(lat, lon, lastLat, lastLon) > GPS_IMMEDIATE_SEND_DISTANCE_METERS) {
     shouldSend = true;
     eventTriggered = true;
     reasonGpsDistance = true;
+  }
+
+  if (activeBatchDue && (hasBufferedGpsTrack() || hasBufferedHrTrack())) {
+    shouldSend = true;
+    reasonGpsBatchInterval = hasBufferedGpsTrack();
+    reasonHrInterval = hasBufferedHrTrack();
   }
 
   if (gpsTrackOverflow) {
@@ -952,7 +1030,7 @@ void loop() {
     // Estä "first HR value" -syyn toistuminen joka loopilla.
   }
 
-  if (lastBPM > 0 && currentBPM > 0 &&
+  if (activeBatchDue && lastBPM > 0 && currentBPM > 0 &&
       abs(currentBPM - lastBPM) >= BPM_CHANGE_THRESHOLD) {
     shouldSend = true;
     eventTriggered = true;
@@ -971,6 +1049,17 @@ void loop() {
       heartbeatTriggered = true;
       reasonHeartbeat = true;
     }
+  }
+
+  if (!shouldSend && currentBPM > 0 && millis() - lastNoSendDiag > 10000UL) {
+    lastNoSendDiag = millis();
+    LOGI("Send not due: bpm=" + String(currentBPM) +
+         " lastBPM=" + String(lastBPM) +
+         " hrSamples=" + String(hrTrackCount) +
+         " lastHrSentAgo=" + String(lastHrSent == 0 ? 0 : (millis() - lastHrSent) / 1000UL) + "s" +
+         " hrInterval=" + String(HR_SEND_INTERVAL_MS / 1000UL) + "s" +
+         " lte=" + String(lteReady ? "1" : "0") +
+         " backoff=" + String(isSendBackoffActive() ? "1" : "0"));
   }
 
   if (shouldSend && !lteReady) {
