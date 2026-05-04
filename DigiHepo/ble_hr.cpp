@@ -212,45 +212,30 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
       seenSerial7 = findSevenDigitToken(advertisedDevice->getName());
     }
 
-    if (seenId.length() == 0 && advertisedDevice->haveManufacturerData()) {
-      const uint8_t count = advertisedDevice->getManufacturerDataCount();
-      for (uint8_t i = 0; i < count; i++) {
-        const std::string data = advertisedDevice->getManufacturerData(i);
-        seenId = findHrIdToken(data);
-        if (seenSerial7.length() == 0) {
-          seenSerial7 = findSevenDigitToken(data);
-        }
-        if (seenId.length() > 0) {
-          break;
-        }
-      }
-    }
-
-    if (seenId.length() == 0 && advertisedDevice->haveServiceData()) {
-      const uint8_t count = advertisedDevice->getServiceDataCount();
-      for (uint8_t i = 0; i < count; i++) {
-        const std::string data = advertisedDevice->getServiceData(i);
-        seenId = findHrIdToken(data);
-        if (seenSerial7.length() == 0) {
-          seenSerial7 = findSevenDigitToken(data);
-        }
-        if (seenId.length() > 0) {
-          break;
-        }
-      }
-    }
-
     const bool looksPolar = seenName.startsWith("Polar");
     const bool looksCl806 = seenName.indexOf("CL806") >= 0 || seenName.indexOf("CL-806") >= 0;
+    const bool advertisesHrService = advertisedDevice->isAdvertisingService(NimBLEUUID((uint16_t)0x180D));
     const bool looksTarget = (seenId.length() > 0 && gHrDeviceId.length() > 0 && seenId == gHrDeviceId);
 
-    if ((looksPolar || looksCl806 || looksTarget) && millis() - gLastBleAnyDiag > 2000UL) {
+    const bool targetIsCl806 = gHrDeviceId.startsWith("CL806-");
+    const bool targetIsPolarStyle = gHrDeviceId.length() == 8;
+    const bool candidateSameFamily = (targetIsCl806 && looksCl806) || (targetIsPolarStyle && looksPolar);
+
+    if ((looksTarget || candidateSameFamily) && millis() - gLastBleAnyDiag > 30000UL) {
       gLastBleAnyDiag = millis();
-      BLE_LOGV("BLE adv name=" + seenName + " id=" + seenId + " target=" + gHrDeviceId);
+      BLE_LOGV("BLE adv candidate name=" + seenName +
+               " id=" + seenId +
+               " serial7=" + seenSerial7 +
+               " hrSvc=" + String(advertisesHrService ? "1" : "0") +
+               " target=" + gHrDeviceId);
     }
 
+    const bool seenIsCl806 = seenId.startsWith("CL806-") || looksCl806;
+    const bool seenIsPolarStyle = seenId.length() == 8 || looksPolar;
+
     if (seenId.length() > 0 && gHrDeviceId.length() > 0 && seenId != gHrDeviceId &&
-        millis() - gLastBleDiag > 3000UL) {
+        ((targetIsCl806 && seenIsCl806) || (targetIsPolarStyle && seenIsPolarStyle)) &&
+        millis() - gLastBleDiag > 30000UL) {
       gLastBleDiag = millis();
       BLE_LOGV("BLE ID mismatch seen=" + seenId + " target=" + gHrDeviceId);
     }
@@ -263,13 +248,22 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     String upperName = seenName;
     upperName.toUpperCase();
     const bool idInNameMatch = (hasTargetId && upperName.indexOf(gHrDeviceId) >= 0);
-    const bool cl806SerialMatch = gHrDeviceId.startsWith("CL806-") &&
+    const bool cl806SerialMatch = targetIsCl806 &&
                                   seenSerial7.length() == 7 &&
                                   gHrDeviceId.endsWith(seenSerial7);
-    const bool cl806FallbackMatch = gHrDeviceId.startsWith("CL806-") && looksCl806 && seenId.length() == 0;
-    const bool idMatch = (hasTargetId && (seenId == gHrDeviceId || idInNameMatch || cl806SerialMatch || cl806FallbackMatch));
+    const bool idMatch = (hasTargetId && (seenId == gHrDeviceId ||
+                                          idInNameMatch ||
+                                          cl806SerialMatch));
 
     if (!idMatch) {
+      if (targetIsCl806 && (looksCl806 || seenSerial7.length() == 7) &&
+          millis() - gLastBleDiag > 30000UL) {
+        gLastBleDiag = millis();
+        BLE_LOGV("BLE CL806 not target name=" + seenName +
+                 " id=" + seenId +
+                 " serial7=" + seenSerial7 +
+                 " target=" + gHrDeviceId);
+      }
       return;
     }
 
@@ -278,8 +272,6 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
       gLastTargetMatchLogMs = millis();
       if (cl806SerialMatch) {
         LOGI("BLE target match by CL806 serial: " + seenSerial7);
-      } else if (cl806FallbackMatch) {
-        LOGI("BLE target fallback match by CL806 name: " + seenName);
       } else if (seenId.length() == 8) {
         BLE_LOGV("BLE target match: " + seenId);
       } else {
@@ -304,7 +296,7 @@ static void configureScanner() {
 
   pBLEScan->setScanCallbacks(gScanCallbacks, true);
   pBLEScan->setActiveScan(true);
-  pBLEScan->setDuplicateFilter(0);
+  pBLEScan->setDuplicateFilter(1);
   pBLEScan->setInterval(100);
   pBLEScan->setWindow(99);
   pBLEScan->setMaxResults(0);

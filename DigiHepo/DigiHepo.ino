@@ -290,10 +290,6 @@ static bool telemetrySamplesHaveValidTimestamps() {
     }
   }
 
-  if (gpsTrackCount == 0 && lastKnownGpsValid && !isValidEpochMs(sampleEpochMs(lastKnownGpsAt))) {
-    return false;
-  }
-
   return true;
 }
 
@@ -306,19 +302,11 @@ static String buildTelemetrySamplesJson() {
   bool first = true;
   size_t gpsIndex = 0;
   size_t hrIndex = 0;
-  bool addedLastKnownGps = false;
 
-  while (gpsIndex < gpsTrackCount || hrIndex < hrTrackCount ||
-         (gpsTrackCount == 0 && lastKnownGpsValid && !addedLastKnownGps)) {
+  while (gpsIndex < gpsTrackCount || hrIndex < hrTrackCount) {
     const bool useGps = gpsIndex < gpsTrackCount &&
                         (hrIndex >= hrTrackCount ||
                          gpsTrackBuffer[gpsIndex].recordedAt <= hrTrackBuffer[hrIndex].recordedAt);
-    const bool useLastKnownGps = !useGps &&
-                                 hrIndex >= hrTrackCount &&
-                                 gpsTrackCount == 0 &&
-                                 lastKnownGpsValid &&
-                                 !addedLastKnownGps;
-
     if (!first) {
       json += ",";
     }
@@ -331,13 +319,6 @@ static String buildTelemetrySamplesJson() {
       json += ",\"longitude\":" + String(gpsTrackBuffer[gpsIndex].lon, 6);
       json += "}";
       gpsIndex++;
-    } else if (useLastKnownGps) {
-      json += "{";
-      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(lastKnownGpsAt));
-      json += ",\"latitude\":" + String(lastKnownLat, 6);
-      json += ",\"longitude\":" + String(lastKnownLon, 6);
-      json += "}";
-      addedLastKnownGps = true;
     } else {
       json += "{";
       json += "\"timestamp\":" + uint64ToString(sampleEpochMs(hrTrackBuffer[hrIndex].recordedAt));
@@ -665,16 +646,12 @@ static bool sendData(double lat, double lon, bool gpsOk) {
 
   const bool hasHr = (currentBPM > 0 && hrId.length() > 0);
   const bool hasGpsTrack = hasBufferedGpsTrack();
-  const bool hasLastKnownGps = lastKnownGpsValid;
-  const bool hasGps = gpsOk || hasGpsTrack || hasLastKnownGps;
+  const bool hasGps = gpsOk || hasGpsTrack;
   const bool hasHrTrack = hasBufferedHrTrack();
-  const bool hasSamples = hasHrTrack || hasGpsTrack || hasLastKnownGps;
+  const bool hasSamples = hasHrTrack || hasGpsTrack;
 
   if (!gpsOk && hasGpsTrack) {
     getLatestBufferedGps(lat, lon);
-  } else if (!gpsOk && hasLastKnownGps) {
-    lat = lastKnownLat;
-    lon = lastKnownLon;
   }
 
   LOGI("sendData flags: hasHr=" + String(hasHr ? "1" : "0") +
@@ -751,7 +728,7 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     payload += ",\"hr\":" + String(currentBPM);
     payload += ",\"bpm\":" + String(currentBPM);
   }
-  if (gpsOk || hasGpsTrack || hasLastKnownGps) {
+  if (gpsOk || hasGpsTrack) {
     payload += ",\"latitude\":" + String(lat, 6);
     payload += ",\"longitude\":" + String(lon, 6);
   }
@@ -772,6 +749,7 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     const String newSessionId = jsonGetString(response, "sessionId");
     if (okValue == "true" && newSessionId.length() > 0) {
       prefs.putString("sessionId", newSessionId);
+      LOGI("POST sessionId accepted: " + newSessionId);
     }
 
     saveDataToSD(payload);
