@@ -15,6 +15,7 @@ static int gLastConfigHttpCode = 0;
 static String gLastConfigErrorBody = "";
 
 static constexpr size_t MAX_HTTP_READ_BYTES = HTTP_MAX_READ_BYTES;
+static unsigned long gLastNtpSyncAttempt = 0;
 
 static bool waitForResponse(const String &needle, uint32_t timeoutMs, String *fullOut = nullptr) {
   const uint32_t start = millis();
@@ -462,64 +463,102 @@ static uint32_t daysBeforeMonth(int year, int month) {
   return days;
 }
 
-bool getNetworkEpochMs(uint64_t &epochMs) {
+static bool trySyncModemClockWithNtp() {
+  const unsigned long now = millis();
+  if (gLastNtpSyncAttempt > 0 && now - gLastNtpSyncAttempt < TIME_SYNC_RETRY_INTERVAL_MS) {
+    return false;
+  }
+  gLastNtpSyncAttempt = now;
+
+  if (!gBearerReady && !setupBearer()) {
+    LOGI("NTP time sync skipped: bearer not ready");
+    return false;
+  }
+
+  if (!runATQuiet("AT+CNTP=\"pool.ntp.org\",0", "OK", 5000) &&
+      !runATQuiet("AT+CNTP=\"time.google.com\",0", "OK", 5000)) {
+    LOGI("NTP time sync setup not supported");
+    return false;
+  }
+
   String raw;
-  if (!runATCollectRaw("AT+CCLK?", 3000, &raw)) {
-    LOGI("Network time unavailable: no CCLK response");
+  if (!runATCollectRaw("AT+CNTP", 20000, &raw)) {
+    LOGI("NTP time sync no response");
     return false;
   }
 
-  const int quoteStart = raw.indexOf('"');
-  const int quoteEnd = raw.indexOf('"', quoteStart + 1);
-  if (quoteStart < 0 || quoteEnd <= quoteStart) {
-    LOGI("Network time unavailable: " + raw);
-    return false;
-  }
+  raw.replace("\r", "");
+  raw.replace("\n", " ");
+  LOGI("NTP time sync response: " + raw);
+  return raw.indexOf("+CNTP: 0") >= 0;
+}
 
-  const String stamp = raw.substring(quoteStart + 1, quoteEnd);
-  if (stamp.length() < 17) {
-    LOGI("Network time invalid: " + stamp);
-    return false;
-  }
-
-  const int yy = stamp.substring(0, 2).toInt();
-  const int month = stamp.substring(3, 5).toInt();
-  const int day = stamp.substring(6, 8).toInt();
-  const int hour = stamp.substring(9, 11).toInt();
-  const int minute = stamp.substring(12, 14).toInt();
-  const int second = stamp.substring(15, 17).toInt();
-
-  if (yy < 23 || yy > 40 || month < 1 || month > 12 || day < 1 || day > 31 ||
-      hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-    LOGI("Network time not set: " + stamp);
-    return false;
-  }
-
-  int tzQuarterHours = 0;
-  if (stamp.length() >= 20) {
-    const char sign = stamp.charAt(17);
-    const int tz = stamp.substring(18).toInt();
-    if (sign == '-') {
-      tzQuarterHours = -tz;
-    } else if (sign == '+') {
-      tzQuarterHours = tz;
+bool getNetworkEpochMs(uint64_t &epochMs) {
+  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+    String raw;
+    if (!runATCollectRaw("AT+CCLK?", 3000, &raw)) {
+      LOGI("Network time unavailable: no CCLK response");
+      return false;
     }
+
+    const int quoteStart = raw.indexOf('"');
+    const int quoteEnd = raw.indexOf('"', quoteStart + 1);
+    if (quoteStart < 0 || quoteEnd <= quoteStart) {
+      LOGI("Network time unavailable: " + raw);
+      return false;
+    }
+
+    const String stamp = raw.substring(quoteStart + 1, quoteEnd);
+    if (stamp.length() < 17) {
+      LOGI("Network time invalid: " + stamp);
+      return false;
+    }
+
+    const int yy = stamp.substring(0, 2).toInt();
+    const int month = stamp.substring(3, 5).toInt();
+    const int day = stamp.substring(6, 8).toInt();
+    const int hour = stamp.substring(9, 11).toInt();
+    const int minute = stamp.substring(12, 14).toInt();
+    const int second = stamp.substring(15, 17).toInt();
+
+    if (yy < 23 || yy > 40 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+      LOGI("Network time not set: " + stamp);
+      if (attempt == 0 && trySyncModemClockWithNtp()) {
+        delay(1000);
+        continue;
+      }
+      return false;
+    }
+
+    int tzQuarterHours = 0;
+    if (stamp.length() >= 20) {
+      const char sign = stamp.charAt(17);
+      const int tz = stamp.substring(18).toInt();
+      if (sign == '-') {
+        tzQuarterHours = -tz;
+      } else if (sign == '+') {
+        tzQuarterHours = tz;
+      }
+    }
+
+    const int year = 2000 + yy;
+    const uint64_t days = static_cast<uint64_t>(daysBeforeYear(year) + daysBeforeMonth(year, month) + (day - 1));
+    int64_t epochSeconds = static_cast<int64_t>(days * 86400ULL +
+                                               static_cast<uint64_t>(hour) * 3600ULL +
+                                               static_cast<uint64_t>(minute) * 60ULL +
+                                               static_cast<uint64_t>(second));
+    epochSeconds -= static_cast<int64_t>(tzQuarterHours) * 15LL * 60LL;
+    if (epochSeconds <= 0) {
+      LOGI("Network time invalid epoch: " + stamp);
+      return false;
+    }
+
+    epochMs = static_cast<uint64_t>(epochSeconds) * 1000ULL;
+    return true;
   }
 
-  const int year = 2000 + yy;
-  const uint64_t days = static_cast<uint64_t>(daysBeforeYear(year) + daysBeforeMonth(year, month) + (day - 1));
-  int64_t epochSeconds = static_cast<int64_t>(days * 86400ULL +
-                                             static_cast<uint64_t>(hour) * 3600ULL +
-                                             static_cast<uint64_t>(minute) * 60ULL +
-                                             static_cast<uint64_t>(second));
-  epochSeconds -= static_cast<int64_t>(tzQuarterHours) * 15LL * 60LL;
-  if (epochSeconds <= 0) {
-    LOGI("Network time invalid epoch: " + stamp);
-    return false;
-  }
-
-  epochMs = static_cast<uint64_t>(epochSeconds) * 1000ULL;
-  return true;
+  return false;
 }
 
 bool sendHTTP(const String &payload, const String &serverURL, String *responseBody) {

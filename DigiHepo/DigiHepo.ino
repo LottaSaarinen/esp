@@ -31,6 +31,7 @@ unsigned long lastConfigRefresh = 0;
 unsigned long lastConfigAttempt = 0;
 unsigned long lastSendFailure = 0;
 unsigned long lastGpsBatchSent = 0;
+unsigned long lastTimeSyncAttempt = 0;
 
 Preferences prefs;
 bool lteReady = false;
@@ -266,6 +267,12 @@ static bool ensureTelemetryClock(const String &reason) {
     return true;
   }
 
+  const unsigned long now = millis();
+  if (lastTimeSyncAttempt > 0 && now - lastTimeSyncAttempt < TIME_SYNC_RETRY_INTERVAL_MS) {
+    return false;
+  }
+
+  lastTimeSyncAttempt = now;
   timeSynced = false;
   return syncNetworkTime(reason);
 }
@@ -379,6 +386,15 @@ static bool isValidHrDeviceId(const String &value) {
     return true;
   }
 
+  if (value.length() == 13 && value.startsWith("CL-806")) {
+    for (size_t i = 6; i < value.length(); i++) {
+      if (!isHrIdChar(value.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   if (value.length() == 13 && value.startsWith("CL806-")) {
     for (size_t i = 6; i < value.length(); i++) {
       if (!isHrIdChar(value.charAt(i))) {
@@ -476,6 +492,9 @@ static bool applyConfig(const String &json) {
   if (hrId.length() == 0) {
     hrId = normalizeHrDeviceId(jsonGetString(json, "hrDeviceId"));
   }
+  LOGI("Config HR raw ESP_HR_DEVICE_ID=" + jsonGetString(json, "ESP_HR_DEVICE_ID") +
+       " hrDeviceId=" + jsonGetString(json, "hrDeviceId") +
+       " normalized=" + hrId);
 
   const String sessionId = normalizedConfigValue(jsonGetString(json, "sessionId"));
   String configId = normalizedConfigValue(jsonGetString(json, "configId"));
@@ -1073,6 +1092,14 @@ void loop() {
   if (shouldSend && isSendBackoffActive()) {
     shouldSend = false;
     LOGI("Send suppressed: failure backoff active, retry in " + String(sendBackoffRemainingMs() / 1000UL) + "s");
+  }
+
+  if (shouldSend && lteReady && !ensureTelemetryClock("pre-send-loop")) {
+    shouldSend = false;
+    if (millis() - lastSendPendingDiag > 10000UL) {
+      lastSendPendingDiag = millis();
+      LOGI("Send pending: waiting valid network time");
+    }
   }
 
   if (shouldSend && lteReady) {

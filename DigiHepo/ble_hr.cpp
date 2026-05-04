@@ -79,6 +79,15 @@ static bool isValidHrDeviceId(const String &value) {
     return true;
   }
 
+  if (value.length() == 13 && value.startsWith("CL-806")) {
+    for (size_t i = 6; i < value.length(); i++) {
+      if (!isIdChar(value.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -95,7 +104,10 @@ static String findHrIdToken(const std::string &raw) {
   String text = String(raw.c_str());
   text.toUpperCase();
 
-  int clPos = text.indexOf("CL806");
+  int clPos = text.indexOf("CL-806");
+  if (clPos < 0) {
+    clPos = text.indexOf("CL806");
+  }
   while (clPos >= 0) {
     String candidate = "";
     for (int i = clPos; i < text.length() && candidate.length() < 13; i++) {
@@ -110,7 +122,15 @@ static String findHrIdToken(const std::string &raw) {
     if (candidate.length() > 0) {
       return candidate;
     }
-    clPos = text.indexOf("CL806", clPos + 1);
+    const int nextHyphenated = text.indexOf("CL-806", clPos + 1);
+    const int nextCompact = text.indexOf("CL806", clPos + 1);
+    if (nextHyphenated < 0) {
+      clPos = nextCompact;
+    } else if (nextCompact < 0) {
+      clPos = nextHyphenated;
+    } else {
+      clPos = min(nextHyphenated, nextCompact);
+    }
   }
 
   String run = "";
@@ -133,6 +153,23 @@ static String findHrIdToken(const std::string &raw) {
   return "";
 }
 
+static String findSevenDigitToken(const std::string &raw) {
+  String run = "";
+  for (size_t i = 0; i < raw.size(); i++) {
+    const char c = raw[i];
+    if (c >= '0' && c <= '9') {
+      run += c;
+      if (run.length() == 7) {
+        return run;
+      }
+      continue;
+    }
+
+    run = "";
+  }
+  return "";
+}
+
 void setHrDeviceId(const String &deviceId) {
   const String nextDeviceId = normalizeHrDeviceId(deviceId);
   if (nextDeviceId == gHrDeviceId) {
@@ -140,6 +177,7 @@ void setHrDeviceId(const String &deviceId) {
   }
 
   gHrDeviceId = nextDeviceId;
+  LOGI("BLE target ID set: " + gHrDeviceId);
   currentBPM = 0;
   gHrNotified = false;
   gHrNotifiedBpm = 0;
@@ -161,6 +199,7 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     gLastAnyAdvMs = millis();
 
     String seenId = "";
+    String seenSerial7 = "";
     String seenName = "";
 
     if (advertisedDevice->haveName()) {
@@ -170,12 +209,17 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
         BLE_LOGV("BLE name seen: " + seenName);
       }
       seenId = findHrIdToken(advertisedDevice->getName());
+      seenSerial7 = findSevenDigitToken(advertisedDevice->getName());
     }
 
     if (seenId.length() == 0 && advertisedDevice->haveManufacturerData()) {
       const uint8_t count = advertisedDevice->getManufacturerDataCount();
       for (uint8_t i = 0; i < count; i++) {
-        seenId = findHrIdToken(advertisedDevice->getManufacturerData(i));
+        const std::string data = advertisedDevice->getManufacturerData(i);
+        seenId = findHrIdToken(data);
+        if (seenSerial7.length() == 0) {
+          seenSerial7 = findSevenDigitToken(data);
+        }
         if (seenId.length() > 0) {
           break;
         }
@@ -185,7 +229,11 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     if (seenId.length() == 0 && advertisedDevice->haveServiceData()) {
       const uint8_t count = advertisedDevice->getServiceDataCount();
       for (uint8_t i = 0; i < count; i++) {
-        seenId = findHrIdToken(advertisedDevice->getServiceData(i));
+        const std::string data = advertisedDevice->getServiceData(i);
+        seenId = findHrIdToken(data);
+        if (seenSerial7.length() == 0) {
+          seenSerial7 = findSevenDigitToken(data);
+        }
         if (seenId.length() > 0) {
           break;
         }
@@ -193,7 +241,7 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     }
 
     const bool looksPolar = seenName.startsWith("Polar");
-    const bool looksCl806 = seenName.indexOf("CL806") >= 0;
+    const bool looksCl806 = seenName.indexOf("CL806") >= 0 || seenName.indexOf("CL-806") >= 0;
     const bool looksTarget = (seenId.length() > 0 && gHrDeviceId.length() > 0 && seenId == gHrDeviceId);
 
     if ((looksPolar || looksCl806 || looksTarget) && millis() - gLastBleAnyDiag > 2000UL) {
@@ -215,7 +263,11 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     String upperName = seenName;
     upperName.toUpperCase();
     const bool idInNameMatch = (hasTargetId && upperName.indexOf(gHrDeviceId) >= 0);
-    const bool idMatch = (hasTargetId && (seenId == gHrDeviceId || idInNameMatch));
+    const bool cl806SerialMatch = gHrDeviceId.startsWith("CL806-") &&
+                                  seenSerial7.length() == 7 &&
+                                  gHrDeviceId.endsWith(seenSerial7);
+    const bool cl806FallbackMatch = gHrDeviceId.startsWith("CL806-") && looksCl806 && seenId.length() == 0;
+    const bool idMatch = (hasTargetId && (seenId == gHrDeviceId || idInNameMatch || cl806SerialMatch || cl806FallbackMatch));
 
     if (!idMatch) {
       return;
@@ -224,7 +276,11 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     gLastTargetSeenMs = millis();
     if (millis() - gLastTargetMatchLogMs > 10000UL) {
       gLastTargetMatchLogMs = millis();
-      if (seenId.length() == 8) {
+      if (cl806SerialMatch) {
+        LOGI("BLE target match by CL806 serial: " + seenSerial7);
+      } else if (cl806FallbackMatch) {
+        LOGI("BLE target fallback match by CL806 name: " + seenName);
+      } else if (seenId.length() == 8) {
         BLE_LOGV("BLE target match: " + seenId);
       } else {
         BLE_LOGV("BLE target match by name token: " + seenName);
