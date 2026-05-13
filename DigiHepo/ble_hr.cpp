@@ -37,6 +37,7 @@ static constexpr unsigned long BLE_HR_STALE_MS = 30000UL;
 static int parseHrFromPayload(const uint8_t *data, size_t length) {
   if (data == nullptr || length < 2) return 0;
   const uint8_t flags = data[0];
+
   if ((flags & 0x01) == 0) {
     return static_cast<int>(data[1]);
   }
@@ -182,6 +183,7 @@ void setHrDeviceId(const String &deviceId) {
   gHrNotified = false;
   gHrNotifiedBpm = 0;
   gConnectRequested = false;
+  gLastConnectAttempt = 0;
   gLastTargetSeenMs = 0;
   gLastTargetMatchLogMs = 0;
 
@@ -223,11 +225,11 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
 
     if ((looksTarget || candidateSameFamily) && millis() - gLastBleAnyDiag > 30000UL) {
       gLastBleAnyDiag = millis();
-      BLE_LOGV("BLE adv candidate name=" + seenName +
-               " id=" + seenId +
-               " serial7=" + seenSerial7 +
-               " hrSvc=" + String(advertisesHrService ? "1" : "0") +
-               " target=" + gHrDeviceId);
+      LOGI("BLE adv candidate name=" + seenName +
+           " id=" + seenId +
+           " serial7=" + seenSerial7 +
+           " hrSvc=" + String(advertisesHrService ? "1" : "0") +
+           " target=" + gHrDeviceId);
     }
 
     const bool seenIsCl806 = seenId.startsWith("CL806-") || looksCl806;
@@ -272,6 +274,8 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
       gLastTargetMatchLogMs = millis();
       if (cl806SerialMatch) {
         LOGI("BLE target match by CL806 serial: " + seenSerial7);
+      } else if (seenId == gHrDeviceId) {
+        LOGI("BLE target match: " + seenId);
       } else if (seenId.length() == 8) {
         BLE_LOGV("BLE target match: " + seenId);
       } else {
@@ -296,7 +300,7 @@ static void configureScanner() {
 
   pBLEScan->setScanCallbacks(gScanCallbacks, true);
   pBLEScan->setActiveScan(true);
-  pBLEScan->setDuplicateFilter(1);
+  pBLEScan->setDuplicateFilter(0);
   pBLEScan->setInterval(100);
   pBLEScan->setWindow(99);
   pBLEScan->setMaxResults(0);
@@ -329,6 +333,10 @@ static void tryReadHrFromTarget() {
   }
 
   if (millis() - gLastConnectAttempt < BLE_CONNECT_MIN_INTERVAL_MS) {
+    if (millis() - gLastBleDiag > 5000UL) {
+      gLastBleDiag = millis();
+      LOGI("BLE connect queued, waiting retry interval");
+    }
     return;
   }
 
@@ -433,6 +441,11 @@ bool initBLE() {
 
 void scanBLE() {
   if (pBLEScan == nullptr) {
+    return;
+  }
+
+  tryReadHrFromTarget();
+  if (gConnectRequested) {
     return;
   }
 

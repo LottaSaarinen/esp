@@ -82,6 +82,16 @@ static bool hrTrackOverflow = false;
 static int lastBufferedBpm = 0;
 static unsigned long lastHrBufferedAt = 0;
 
+struct TelemetrySampleBucket {
+  bool hasHr;
+  bool hasGps;
+  int bpm;
+  double lat;
+  double lon;
+  unsigned long recordedAt;
+  unsigned long minuteBucket;
+};
+
 static bool hasBufferedGpsTrack() {
   return gpsTrackCount > 0;
 }
@@ -115,13 +125,13 @@ static void appendGpsTrackPoint(double lat, double lon) {
   lastKnownLat = lat;
   lastKnownLon = lon;
   lastKnownGpsAt = millis();
+  const unsigned long now = millis();
 
   if (gpsTrackCount > 0) {
-    const GpsTrackPoint &lastPoint = gpsTrackBuffer[gpsTrackCount - 1];
-    if (distanceMeters(lat, lon, lastPoint.lat, lastPoint.lon) < GPS_TRACK_POINT_MIN_METERS) {
-      gpsTrackBuffer[gpsTrackCount - 1].lat = lat;
-      gpsTrackBuffer[gpsTrackCount - 1].lon = lon;
-      gpsTrackBuffer[gpsTrackCount - 1].recordedAt = millis();
+    GpsTrackPoint &lastPoint = gpsTrackBuffer[gpsTrackCount - 1];
+    if (now - lastPoint.recordedAt < TELEMETRY_SAMPLE_INTERVAL_MS) {
+      lastPoint.lat = lat;
+      lastPoint.lon = lon;
       return;
     }
   }
@@ -129,7 +139,7 @@ static void appendGpsTrackPoint(double lat, double lon) {
   if (gpsTrackCount < GPS_BATCH_MAX_POINTS) {
     gpsTrackBuffer[gpsTrackCount].lat = lat;
     gpsTrackBuffer[gpsTrackCount].lon = lon;
-    gpsTrackBuffer[gpsTrackCount].recordedAt = millis();
+    gpsTrackBuffer[gpsTrackCount].recordedAt = now;
     gpsTrackCount++;
     return;
   }
@@ -137,7 +147,7 @@ static void appendGpsTrackPoint(double lat, double lon) {
   gpsTrackOverflow = true;
   gpsTrackBuffer[gpsTrackCount - 1].lat = lat;
   gpsTrackBuffer[gpsTrackCount - 1].lon = lon;
-  gpsTrackBuffer[gpsTrackCount - 1].recordedAt = millis();
+  gpsTrackBuffer[gpsTrackCount - 1].recordedAt = now;
 }
 
 static void appendHrTrackPoint(int bpm) {
@@ -146,9 +156,9 @@ static void appendHrTrackPoint(int bpm) {
   }
 
   const unsigned long now = millis();
-  if (hrTrackCount > 0 &&
-      abs(bpm - lastBufferedBpm) <= HR_SAMPLE_CHANGE_THRESHOLD &&
-      now - lastHrBufferedAt < HR_SAMPLE_MIN_INTERVAL_MS) {
+  if (hrTrackCount > 0 && now - lastHrBufferedAt < HR_SAMPLE_MIN_INTERVAL_MS) {
+    hrTrackBuffer[hrTrackCount - 1].bpm = bpm;
+    lastBufferedBpm = bpm;
     return;
   }
 
@@ -247,7 +257,6 @@ static bool syncNetworkTime(const String &reason) {
 
 static uint64_t sampleEpochMs(unsigned long recordedAt) {
   if (!isValidEpochMs(epochBaseMs)) {
-    LOGI("Invalid epoch base while building sample: " + uint64ToString(epochBaseMs));
     return 0;
   }
 
@@ -277,29 +286,52 @@ static bool ensureTelemetryClock(const String &reason) {
   return syncNetworkTime(reason);
 }
 
-static bool telemetrySamplesHaveValidTimestamps() {
-  for (size_t i = 0; i < gpsTrackCount; i++) {
-    if (!isValidEpochMs(sampleEpochMs(gpsTrackBuffer[i].recordedAt))) {
-      return false;
-    }
-  }
-
-  for (size_t i = 0; i < hrTrackCount; i++) {
-    if (!isValidEpochMs(sampleEpochMs(hrTrackBuffer[i].recordedAt))) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 static uint64_t currentEpochMs() {
   return sampleEpochMs(millis());
 }
 
+static bool appendOptionalTimestamp(String &json, unsigned long recordedAt) {
+  const uint64_t timestamp = sampleEpochMs(recordedAt);
+  if (!isValidEpochMs(timestamp)) {
+    return false;
+  }
+
+  json += "\"timestamp\":" + uint64ToString(timestamp);
+  return true;
+}
+
+static TelemetrySampleBucket *upsertTelemetryBucket(TelemetrySampleBucket *buckets,
+                                                    size_t &bucketCount,
+                                                    unsigned long recordedAt) {
+  const unsigned long minuteBucket = recordedAt / TELEMETRY_SAMPLE_INTERVAL_MS;
+
+  for (size_t i = 0; i < bucketCount; i++) {
+    if (buckets[i].minuteBucket == minuteBucket) {
+      return &buckets[i];
+    }
+  }
+
+  if (bucketCount >= TELEMETRY_BATCH_MAX_SAMPLES) {
+    for (size_t i = 1; i < bucketCount; i++) {
+      buckets[i - 1] = buckets[i];
+    }
+    bucketCount--;
+  }
+
+  TelemetrySampleBucket &bucket = buckets[bucketCount++];
+  bucket.hasHr = false;
+  bucket.hasGps = false;
+  bucket.bpm = 0;
+  bucket.lat = 0.0;
+  bucket.lon = 0.0;
+  bucket.recordedAt = recordedAt;
+  bucket.minuteBucket = minuteBucket;
+  return &bucket;
+}
+
 static String buildTelemetrySamplesJson() {
-  String json = "[";
-  bool first = true;
+  TelemetrySampleBucket buckets[TELEMETRY_BATCH_MAX_SAMPLES];
+  size_t bucketCount = 0;
   size_t gpsIndex = 0;
   size_t hrIndex = 0;
 
@@ -307,26 +339,54 @@ static String buildTelemetrySamplesJson() {
     const bool useGps = gpsIndex < gpsTrackCount &&
                         (hrIndex >= hrTrackCount ||
                          gpsTrackBuffer[gpsIndex].recordedAt <= hrTrackBuffer[hrIndex].recordedAt);
+
+    if (useGps) {
+      TelemetrySampleBucket *bucket = upsertTelemetryBucket(buckets, bucketCount, gpsTrackBuffer[gpsIndex].recordedAt);
+      bucket->hasGps = true;
+      bucket->lat = gpsTrackBuffer[gpsIndex].lat;
+      bucket->lon = gpsTrackBuffer[gpsIndex].lon;
+      if (gpsTrackBuffer[gpsIndex].recordedAt < bucket->recordedAt) {
+        bucket->recordedAt = gpsTrackBuffer[gpsIndex].recordedAt;
+      }
+      gpsIndex++;
+    } else {
+      TelemetrySampleBucket *bucket = upsertTelemetryBucket(buckets, bucketCount, hrTrackBuffer[hrIndex].recordedAt);
+      bucket->hasHr = true;
+      bucket->bpm = hrTrackBuffer[hrIndex].bpm;
+      if (hrTrackBuffer[hrIndex].recordedAt < bucket->recordedAt) {
+        bucket->recordedAt = hrTrackBuffer[hrIndex].recordedAt;
+      }
+      hrIndex++;
+    }
+  }
+
+  String json = "[";
+  bool first = true;
+
+  for (size_t i = 0; i < bucketCount; i++) {
     if (!first) {
       json += ",";
     }
     first = false;
 
-    if (useGps) {
-      json += "{";
-      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(gpsTrackBuffer[gpsIndex].recordedAt));
-      json += ",\"latitude\":" + String(gpsTrackBuffer[gpsIndex].lat, 6);
-      json += ",\"longitude\":" + String(gpsTrackBuffer[gpsIndex].lon, 6);
-      json += "}";
-      gpsIndex++;
-    } else {
-      json += "{";
-      json += "\"timestamp\":" + uint64ToString(sampleEpochMs(hrTrackBuffer[hrIndex].recordedAt));
-      json += ",\"hr\":" + String(hrTrackBuffer[hrIndex].bpm);
-      json += ",\"bpm\":" + String(hrTrackBuffer[hrIndex].bpm);
-      json += "}";
-      hrIndex++;
+    json += "{";
+    bool hasField = appendOptionalTimestamp(json, buckets[i].recordedAt);
+    if (buckets[i].hasHr) {
+      if (hasField) {
+        json += ",";
+      }
+      json += "\"hr\":" + String(buckets[i].bpm);
+      json += ",\"bpm\":" + String(buckets[i].bpm);
+      hasField = true;
     }
+    if (buckets[i].hasGps) {
+      if (hasField) {
+        json += ",";
+      }
+      json += "\"latitude\":" + String(buckets[i].lat, 6);
+      json += ",\"longitude\":" + String(buckets[i].lon, 6);
+    }
+    json += "}";
   }
 
   json += "]";
@@ -665,23 +725,10 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     return false;
   }
 
-  if (!ensureTelemetryClock("pre-send")) {
-    LOGI("Telemetry send skipped: missing epoch timestamp");
-    return false;
+  if (!hasValidTelemetryClock()) {
+    ensureTelemetryClock("pre-send");
   }
-
-  if (!telemetrySamplesHaveValidTimestamps()) {
-    LOGI("Telemetry send skipped: invalid sample timestamp");
-    timeSynced = false;
-    return false;
-  }
-
   const uint64_t packetTimestamp = currentEpochMs();
-  if (!isValidEpochMs(packetTimestamp)) {
-    LOGI("Telemetry send skipped: invalid packet timestamp " + uint64ToString(packetTimestamp));
-    timeSynced = false;
-    return false;
-  }
 
   if (!hasConfigIdentity(payloadOwnerUid, configId) || hrId.length() == 0) {
     LOGI("Missing ownerUid/configId, refreshing config before send");
@@ -719,7 +766,9 @@ static bool sendData(double lat, double lon, bool gpsOk) {
   payload += "\"userId\":\"" + payloadOwnerUid + "\"";
   payload += ",\"deviceId\":\"" + configId + "\"";
   payload += ",\"configId\":\"" + configId + "\"";
-  payload += ",\"timestamp\":" + uint64ToString(packetTimestamp);
+  if (isValidEpochMs(packetTimestamp)) {
+    payload += ",\"timestamp\":" + uint64ToString(packetTimestamp);
+  }
   if (sessionId.length() > 0) {
     payload += ",\"sessionId\":\"" + sessionId + "\"";
   }
@@ -1072,12 +1121,8 @@ void loop() {
     LOGI("Send suppressed: failure backoff active, retry in " + String(sendBackoffRemainingMs() / 1000UL) + "s");
   }
 
-  if (shouldSend && lteReady && !ensureTelemetryClock("pre-send-loop")) {
-    shouldSend = false;
-    if (millis() - lastSendPendingDiag > 10000UL) {
-      lastSendPendingDiag = millis();
-      LOGI("Send pending: waiting valid network time");
-    }
+  if (shouldSend && lteReady && !hasValidTelemetryClock()) {
+    ensureTelemetryClock("pre-send-loop");
   }
 
   if (shouldSend && lteReady) {

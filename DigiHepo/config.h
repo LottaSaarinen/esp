@@ -14,22 +14,57 @@
 #define SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/addEspData"
 #define LEGACY_SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/telemetry"
 #define CONFIG_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/getDeviceConfig"
-
-// GPS liike metriä ennen kuin lähetetään uusi datapaketti.
 #define DISTANCE_THRESHOLD 20.0
 
-#define GPS_TRACK_POINT_MIN_METERS 10.0
-#define GPS_BATCH_SEND_INTERVAL_MS 300000UL
-#define GPS_BATCH_MAX_POINTS 120
-#define GPS_IMMEDIATE_SEND_DISTANCE_METERS 20.0
-#define HR_BATCH_MAX_POINTS 40
-#define HR_SAMPLE_MIN_INTERVAL_MS 10000UL
-#define HR_SEND_INTERVAL_MS 300000UL
-#define HR_SAMPLE_CHANGE_THRESHOLD 3
+// Maksimimäärä telemetry-sampleja yhdessä batch-lähetyksessä.
+// Kun 30 samplea täyttyy, batch voidaan lähettää heti.
+#define TELEMETRY_BATCH_MAX_SAMPLES 20
+
+// Kuinka usein telemetry/GPS sample otetaan.
+// 30000 ms = 30 sekuntia.
+#define TELEMETRY_SAMPLE_INTERVAL_MS 30000UL
+
+// GPS-piste tallennetaan vain jos edellisestä pisteestä
+// on liikuttu vähintään 20 metriä.
+// Estää turhan "paikallaan värinän".
+#define GPS_TRACK_POINT_MIN_METERS 20.0
+
+// GPS-batch lähetetään vähintään 10 minuutin välein,
+// vaikka max pisteitä ei olisi täynnä.
+// 600000 ms = 10 min.
+#define GPS_BATCH_SEND_INTERVAL_MS 600000UL
+
+// Maksimimäärä GPS-pisteitä yhdessä lähetyksessä.
+// Jos 15 pistettä täyttyy ennen 10 min aikaa,
+// lähetys voidaan tehdä heti.
+#define GPS_BATCH_MAX_POINTS 15
+
+// Jos laite liikkuu vähintään 5 metriä,
+// voidaan tehdä välitön GPS-lähetys ilman batch-odotusta.
+// HUOM: tämä voi kasvattaa datankulutusta paljon,
+// jos toteutus oikeasti käyttää tätä triggeriä.
+#define GPS_IMMEDIATE_SEND_DISTANCE_METERS 5000
+
+// Maksimimäärä syke(HR)-pisteitä yhdessä batchissa.
+#define HR_BATCH_MAX_POINTS 15
+
+// Sykettä ei sampleta tätä useammin.
+// Käyttää samaa arvoa kuin telemetry sample interval.
+// = 30 sekuntia.
+#define HR_SAMPLE_MIN_INTERVAL_MS TELEMETRY_SAMPLE_INTERVAL_MS
+
+// Syke-data lähetetään vähintään 10 minuutin välein,
+// vaikka muutoksia ei tapahtuisi.
+#define HR_SEND_INTERVAL_MS 600000UL
+
+// Kuinka paljon sykkeen pitää muuttua,
+// jotta uusi HR-sample tallennetaan/lähetetään.
+// 0 = kaikki muutokset hyväksytään.
+#define HR_SAMPLE_CHANGE_THRESHOLD 7
 
 // Syke nousu joka laukaisee datapaketin.Rice ylös change muutos
 //#define BPM_RISE_THRESHOLD 10
-#define BPM_CHANGE_THRESHOLD 10
+#define BPM_CHANGE_THRESHOLD 30
 
 // Event-lähetysten minimiväli millisekunteina.
 // 300000 ms = 5 min
@@ -44,7 +79,7 @@
 // 600000 ms = 10 min
 //15min 900000
 //30 min 1800000
-#define HEARTBEAT_INTERVAL 1800000UL
+#define HEARTBEAT_INTERVAL 600000UL
 
 // Syke lähetetään vähintään tällä välillä, vaikka BPM ei muuttuisi paljon.
 
@@ -54,15 +89,19 @@
 // GPS maksimi HDOP. 8 on löysä
 #define GPS_MAX_HDOP 3.5
 
-// 0 = käytä vain laadullisesti varmennettua GNSS-dataa. 1 ettii vanhaa paikkaa
-// 1 = salli myös CGPSINFO fallback
-#define GPS_ALLOW_LEGACY_FIX_FALLBACK 1
+// 0 = hyväksy vain laadullisesti varmennettu GNSS-fix.
+// 1 = salli myös CGPSINFO ilman GNSS-laatutietoa.
+#define GPS_ALLOW_LEGACY_FIX_FALLBACK 0
 
+// 1 = hyväksy tämänhetkinen CGPSINFO-koordinaatti, jos modeemi ei anna
+// erillistä GNSS-laatutietoa. Tämä ei käytä vanhaa/stale-sijaintia. saattaa fallbackata
+#define GPS_ACCEPT_CURRENT_CGPSINFO_WITHOUT_QUALITY 1
+//0 usein tarkoittaa käytännössä “älä tarkista ikää ollenkaan” tai “stale disabled”, riippuen koodista.
 #define GPS_STALE_FIX_MS 0UL
 
 // Jos mitään dataa ei ole, keepalive tämän ajan välein.
 // 30000 ms = 30 s
-#define NO_DATA_KEEPALIVE_INTERVAL 1800000UL
+#define NO_DATA_KEEPALIVE_INTERVAL 180000UL
 //600000UL
 
 // Kuinka usein haetaan uusi konfiguraatio palvelimelta.
@@ -104,3 +143,36 @@
 
 // Set to 0 if no SD card is installed.
 #define USE_SD_MMC 0
+
+
+
+// Maksimi sallittu GPS-nopeus metreinä sekunnissa.
+//
+// 25 m/s ≈ 90 km/h
+//
+// Estää GPS-teleportit ja ghost-positionit,
+// erityisesti sisätiloissa ja heikossa signaalissa.
+//
+// Riittää normaalisti:
+// - kävelyyn
+// - pyöräilyyn
+// - autoon kaupungissa
+//
+// Nosta arvoa jos laitetta käytetään
+// moottoritiellä/junassa.
+//#define GPS_MAX_SPEED_MPS 17.0
+
+// Maksimi sallittu yksittäinen GPS-hyppy metreinä
+// lyhyessä ajassa.
+//
+// Estää tilanteet joissa GPS hyppää
+// takaisin lähtöpisteeseen tai useita
+// satoja metrejä sekunneissa.
+
+
+// Aikaraja teleport-tarkistukselle.
+//
+// Jos GPS siirtyy yli
+// GPS_MAX_JUMP_DISTANCE_METERS
+// tämän ajan sisällä -> reject fix.
+//#define GPS_MAX_JUMP_TIME_MS 10000UL

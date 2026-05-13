@@ -364,12 +364,16 @@ static void logSignalState() {
 
 static void logGnssAtState() {
   LOGI("GNSS AT check begin");
+  LOGI("ATI => " + runATRaw("ATI", 3000));
+  LOGI("AT+CGMM => " + runATRaw("AT+CGMM", 3000));
   LOGI("AT+CGPS? => " + runATRaw("AT+CGPS?", 3000));
   LOGI("AT+CGPS=1 => " + runATRaw("AT+CGPS=1", 3000));
   LOGI("AT+CGPSSTATUS? => " + runATRaw("AT+CGPSSTATUS?", 3000));
   LOGI("AT+CGPSINFO => " + runATRaw("AT+CGPSINFO", 3000));
   LOGI("AT+CGNSPWR? => " + runATRaw("AT+CGNSPWR?", 3000));
   LOGI("AT+CGNSPWR=1 => " + runATRaw("AT+CGNSPWR=1", 3000));
+  LOGI("AT+CGNSSPWR? => " + runATRaw("AT+CGNSSPWR?", 3000));
+  LOGI("AT+CGNSSPWR=1 => " + runATRaw("AT+CGNSSPWR=1", 3000));
   LOGI("AT+CGNSMOD? => " + runATRaw("AT+CGNSMOD?", 3000));
   LOGI("AT+CGNSMOD=1 => " + runATRaw("AT+CGNSMOD=1", 3000));
   LOGI("AT+CGNSSEQ=\"RMC\" => " + runATRaw("AT+CGNSSEQ=\"RMC\"", 3000));

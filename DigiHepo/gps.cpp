@@ -214,22 +214,6 @@ static bool isQualityAcceptable(const GnssQuality &quality) {
   return true;
 }
 
-static bool isWeakQualityAcceptable(const GnssQuality &quality) {
-  if (!quality.parsed || !quality.fixOk) {
-    return false;
-  }
-
-  if (quality.satsUsed < 1) {
-    return false;
-  }
-
-  if (quality.hasHdop && quality.hdop > 15.0) {
-    return false;
-  }
-
-  return true;
-}
-
 bool readGPS(double &lat, double &lon) {
   static unsigned long lastGpsDiag = 0;
   static unsigned long lastGpsRecovery = 0;
@@ -268,26 +252,12 @@ bool readGPS(double &lat, double &lon) {
   }
 
   const bool qualityOk = qualityParsed && isQualityAcceptable(quality);
-  const bool weakQualityOk = qualityParsed && isWeakQualityAcceptable(quality);
 
   if (coordsOk && qualityOk) {
     lastGoodFix.valid = true;
     lastGoodFix.lat = lat;
     lastGoodFix.lon = lon;
     lastGoodFix.timestamp = millis();
-    return true;
-  }
-
-  if (coordsOk && weakQualityOk) {
-    lastGoodFix.valid = true;
-    lastGoodFix.lat = lat;
-    lastGoodFix.lon = lon;
-    lastGoodFix.timestamp = millis();
-    if (millis() - lastGpsDiag > 10000UL) {
-      lastGpsDiag = millis();
-      LOGI("GPS weak fix accepted: satsUsed=" + String(quality.satsUsed) +
-           (quality.hasHdop ? " hdop=" + String(quality.hdop, 1) : " hdop=?"));
-    }
     return true;
   }
 
@@ -300,6 +270,20 @@ bool readGPS(double &lat, double &lon) {
     if (millis() - lastGpsDiag > 10000UL) {
       lastGpsDiag = millis();
       LOGI("GPS fallback: accepted CGPSINFO without GNSS quality confirmation");
+    }
+    return true;
+  }
+#endif
+
+#if GPS_ACCEPT_CURRENT_CGPSINFO_WITHOUT_QUALITY
+  if (cgpsInfoCoordsOk && !qualityParsed) {
+    lastGoodFix.valid = true;
+    lastGoodFix.lat = lat;
+    lastGoodFix.lon = lon;
+    lastGoodFix.timestamp = millis();
+    if (millis() - lastGpsDiag > 10000UL) {
+      lastGpsDiag = millis();
+      LOGI("GPS current CGPSINFO fix accepted without GNSS quality confirmation");
     }
     return true;
   }
@@ -332,9 +316,13 @@ bool readGPS(double &lat, double &lon) {
   if (!coordsOk && millis() - lastGpsRecovery > 60000UL) {
     lastGpsRecovery = millis();
     LOGI("GPS recovery: status => " + runGpsCommand("AT+CGPSSTATUS?", 3000));
-    LOGI("GPS recovery: enable => " + runGpsCommand("AT+CGPS=1", 5000));
+    LOGI("GPS recovery: CGPS enable => " + runGpsCommand("AT+CGPS=1", 5000));
+    LOGI("GPS recovery: CGNSPWR enable => " + runGpsCommand("AT+CGNSPWR=1", 5000));
+    LOGI("GPS recovery: CGNSSPWR enable => " + runGpsCommand("AT+CGNSSPWR=1", 5000));
     LOGI("GPS recovery: info => " + runGpsCommand("AT+CGPSINFO", 3000));
   }
 
   return false;
 }
+
+   
