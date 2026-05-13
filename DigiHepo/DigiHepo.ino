@@ -451,6 +451,12 @@ static bool isValidHrDeviceId(const String &value) {
 static String normalizeHrDeviceId(String value) {
   value = normalizedConfigValue(value);
   value.toUpperCase();
+  if (value.startsWith("CL-806-") && value.length() == 14) {
+    value = "CL806-" + value.substring(7);
+  }
+  if (value.startsWith("CL-806") && value.length() == 13) {
+    value = "CL806-" + value.substring(6);
+  }
   if (value.startsWith("CL806") && !value.startsWith("CL806-") && value.length() == 12) {
     value = "CL806-" + value.substring(5);
   }
