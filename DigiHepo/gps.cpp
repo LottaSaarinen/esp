@@ -324,5 +324,3 @@ bool readGPS(double &lat, double &lon) {
 
   return false;
 }
-
-   

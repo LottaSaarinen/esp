@@ -479,12 +479,10 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
                                   looksCl806 &&
                                   seenSerial7.length() == 7 &&
                                   gHrDeviceId.endsWith(seenSerial7);
-    const bool cl806FallbackMatch = targetIsCl806 && looksCl806 && seenId.length() == 0;
     const bool idMatch = (hasTargetId && (seenId == gHrDeviceId ||
                                           idInNameMatch ||
                                           idInAdvMatch ||
-                                          cl806SerialMatch ||
-                                          cl806FallbackMatch));
+                                          cl806SerialMatch));
 
     if (!idMatch) {
       if (targetIsCl806 && (looksCl806 || seenSerial7.length() == 7) &&
@@ -511,8 +509,6 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
       gLastTargetMatchLogMs = millis();
       if (cl806SerialMatch) {
         LOGI("BLE target match by CL806 serial: " + seenSerial7);
-      } else if (cl806FallbackMatch) {
-        LOGI("BLE target fallback match by CL806 name: " + seenName);
       } else if (seenId == gHrDeviceId) {
         LOGI("BLE target match: " + seenId);
       } else if (seenId.length() == 8) {

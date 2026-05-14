@@ -107,6 +107,13 @@
 //0 usein tarkoittaa käytännössä “älä tarkista ikää ollenkaan” tai “stale disabled”, riippuen koodista.
 #define GPS_STALE_FIX_MS 0UL
 
+// Sisälle tullessa GPS voi hypätä hetkeksi kauas. Hylätään yksittäiset nopeat
+// hypyt, vaikka modeemi väittäisi laatutiedon olevan ok.
+//#define GPS_MAX_JUMP_DISTANCE_METERS 250.0
+//#define GPS_MAX_JUMP_TIME_MS 120000UL
+//#define GPS_JUMP_REJECT_MAX_HDOP 2.0
+//#define GPS_JUMP_REJECT_MIN_SATS 6
+
 // Jos mitään dataa ei ole, keepalive tämän ajan välein.
 // 30000 ms = 30 s
 #define NO_DATA_KEEPALIVE_INTERVAL 180000UL
