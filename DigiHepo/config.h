@@ -11,6 +11,14 @@
 #endif
 #endif
 
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+
 #define SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/addEspData"
 #define LEGACY_SERVER_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/telemetry"
 #define CONFIG_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/getDeviceConfig"
@@ -132,6 +140,7 @@
 
 #define LTE_ATTACH_TIMEOUT_MS 90000
 #define HTTP_TIMEOUT_MS 45000
+#define WIFI_CONNECT_TIMEOUT_MS 15000UL
 
 // Uudet retry/backoff-määrittelyt
 #define SEND_FAILURE_BACKOFF_MS 30000UL

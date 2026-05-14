@@ -1,10 +1,15 @@
 #include "lte.h"
 #include "config.h"
 #include "log.h"
+#include <HTTPClient.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
 
 HardwareSerial SerialAT(1);
 static uint32_t gModemBaud = MODEM_BAUD;
 
+static bool gWifiReady = false;
 static bool gBearerReady = false;
 static bool gHttpInitialized = false;
 static bool gHttpSslEnabled = false;
@@ -16,6 +21,131 @@ static String gLastConfigErrorBody = "";
 
 static constexpr size_t MAX_HTTP_READ_BYTES = HTTP_MAX_READ_BYTES;
 static unsigned long gLastNtpSyncAttempt = 0;
+
+static bool hasWifiCredentials() {
+  return String(WIFI_SSID).length() > 0;
+}
+
+static bool ensureWiFiConnected(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
+  if (!hasWifiCredentials()) {
+    gWifiReady = false;
+    return false;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    gWifiReady = true;
+    return true;
+  }
+
+  LOGI("WiFi connecting to: " + String(WIFI_SSID));
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  const unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
+    delay(250);
+  }
+
+  gWifiReady = (WiFi.status() == WL_CONNECTED);
+  if (gWifiReady) {
+    LOGI("WiFi connected ip=" + WiFi.localIP().toString());
+  } else {
+    LOGI("WiFi connect failed");
+  }
+  return gWifiReady;
+}
+
+static bool beginHttpClient(HTTPClient &http, WiFiClientSecure &client, const String &url) {
+  client.setInsecure();
+  if (!http.begin(client, url)) {
+    LOGI("WiFi HTTP begin failed: " + url);
+    return false;
+  }
+
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (String(ESP_API_KEY).length() > 0) {
+    http.addHeader("x-api-key", ESP_API_KEY);
+  }
+  return true;
+}
+
+static bool sendHTTPWiFi(const String &payload, const String &serverURL, String *responseBody) {
+  if (!ensureWiFiConnected()) {
+    return false;
+  }
+
+  WiFiClientSecure client;
+  HTTPClient http;
+  if (!beginHttpClient(http, client, serverURL)) {
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  const int httpCode = http.POST(payload);
+  gLastPostHttpCode = httpCode;
+  const String body = http.getString();
+  http.end();
+
+  if (responseBody != nullptr) {
+    *responseBody = body;
+  }
+
+  LOGI("WiFi POST status=" + String(httpCode));
+  if (body.length() > 0) {
+    LOGI("WiFi POST body: " + body);
+  }
+  return httpCode >= 200 && httpCode < 300;
+}
+
+static String getConfigWiFi(const String &url) {
+  if (!ensureWiFiConnected()) {
+    return "";
+  }
+
+  WiFiClientSecure client;
+  HTTPClient http;
+  if (!beginHttpClient(http, client, url)) {
+    return "";
+  }
+
+  const int httpCode = http.GET();
+  const String body = http.getString();
+  http.end();
+
+  gLastConfigHttpCode = httpCode;
+  LOGI("[getDeviceConfig WiFi response]");
+  LOGI("httpCode=" + String(httpCode));
+  LOGI(body);
+
+  if (httpCode < 200 || httpCode >= 300) {
+    gLastConfigErrorBody = body;
+    return "";
+  }
+
+  return body;
+}
+
+static bool getWiFiEpochMs(uint64_t &epochMs) {
+  if (!ensureWiFiConnected(3000)) {
+    return false;
+  }
+
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+
+  const unsigned long start = millis();
+  time_t now = 0;
+  while (millis() - start < 10000UL) {
+    time(&now);
+    if (now > 1700000000) {
+      epochMs = static_cast<uint64_t>(now) * 1000ULL;
+      return true;
+    }
+    delay(250);
+  }
+
+  LOGI("WiFi time sync failed");
+  return false;
+}
 
 static bool waitForResponse(const String &needle, uint32_t timeoutMs, String *fullOut = nullptr) {
   const uint32_t start = millis();
@@ -382,6 +512,8 @@ static void logGnssAtState() {
 }
 
 bool initLTE() {
+  const bool wifiOk = ensureWiFiConnected();
+
   pulsePwrKey();
 
   resetHttpStateFlags();
@@ -397,6 +529,10 @@ bool initLTE() {
   }
 
   if (!found) {
+    if (wifiOk) {
+      LOGI("No AT response from modem, continuing with WiFi internet only");
+      return true;
+    }
     LOGI("No AT response from modem. Check MODEM_RX/MODEM_TX wiring, modem power, and PWRKEY.");
     return false;
   }
@@ -412,6 +548,12 @@ bool initLTE() {
   LOGI(gnssEnabled ? "GNSS enable command accepted" : "GNSS enable command not accepted");
   logGnssAtState();
 
+  if (wifiOk) {
+    LOGI("Using WiFi internet; LTE attach skipped");
+    logSignalState();
+    return true;
+  }
+
   const uint32_t attachStart = millis();
   bool attached = false;
   while (millis() - attachStart < LTE_ATTACH_TIMEOUT_MS) {
@@ -423,6 +565,11 @@ bool initLTE() {
   }
 
   if (!attached) {
+    if (wifiOk) {
+      LOGI("LTE attach timeout, continuing with WiFi internet");
+      logSignalState();
+      return true;
+    }
     LOGI("LTE attach timeout");
     logSignalState();
     return false;
@@ -430,7 +577,7 @@ bool initLTE() {
 
   const bool bearerOk = setupBearer();
   logSignalState();
-  return bearerOk;
+  return wifiOk || bearerOk;
 }
 
 void lteOff() {
@@ -498,6 +645,10 @@ static bool trySyncModemClockWithNtp() {
 }
 
 bool getNetworkEpochMs(uint64_t &epochMs) {
+  if (getWiFiEpochMs(epochMs)) {
+    return true;
+  }
+
   for (uint8_t attempt = 0; attempt < 2; attempt++) {
     String raw;
     if (!runATCollectRaw("AT+CCLK?", 3000, &raw)) {
@@ -570,6 +721,12 @@ bool sendHTTP(const String &payload, const String &serverURL, String *responseBo
 
   LOGI("POST URL: " + serverURL);
 
+  if (sendHTTPWiFi(payload, serverURL, responseBody)) {
+    return true;
+  }
+
+  LOGI("WiFi POST unavailable/failed, trying LTE");
+
   if (!gBearerReady && !setupBearer()) {
     return false;
   }
@@ -634,10 +791,6 @@ String getConfig(const String &deviceId, const String &ownerUid, const String &e
   gLastConfigHttpCode = 0;
   gLastConfigErrorBody = "";
 
-  if (!gBearerReady && !setupBearer()) {
-    return "";
-  }
-
   String url = String(CONFIG_URL) + "?deviceId=" + deviceId;
   if (espDeviceId.length() > 0) {
     url += "&espDeviceId=" + espDeviceId;
@@ -646,6 +799,18 @@ String getConfig(const String &deviceId, const String &ownerUid, const String &e
     url += "&ownerUid=" + ownerUid;
   }
   LOGI("url=" + url);
+
+  String wifiResponse = getConfigWiFi(url);
+  if (wifiResponse.length() > 0) {
+    return wifiResponse;
+  }
+
+  LOGI("WiFi config unavailable/failed, trying LTE");
+
+  if (!gBearerReady && !setupBearer()) {
+    return "";
+  }
+
   if (!ensureHttpSession(url, false)) {
     httpCleanup();
     return "";
