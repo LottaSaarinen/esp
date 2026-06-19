@@ -24,8 +24,8 @@ static unsigned long gLastTargetSeenMs = 0;
 static unsigned long gLastAnyAdvMs = 0;
 static unsigned long gLastBleRecoverMs = 0;
 static unsigned long gLastTargetMatchLogMs = 0;
-static unsigned long gLastCl806SeenMs = 0;
-static unsigned long gLastCl806MissingDiag = 0;
+static unsigned long gLastAdvertisedHrSeenMs = 0;
+static unsigned long gLastAdvertisedHrMissingDiag = 0;
 static volatile bool gHrNotified = false;
 static volatile int gHrNotifiedBpm = 0;
 static volatile bool gConnectRequested = false;
@@ -39,15 +39,29 @@ static constexpr unsigned long BLE_HR_STALE_MS = 30000UL;
 static constexpr unsigned long BLE_DEVICE_RELOG_MS = 60000UL;
 static constexpr size_t BLE_SEEN_CACHE_SIZE = 16;
 
+struct AdvertisedHrModel {
+  const char *compactPrefix;
+  const char *hyphenatedPrefix;
+};
+
+// These sensors may expose the usable ID only in BLE advertisement data.
+// Read the 7-digit serial after the model name and normalize it to MODEL-1234567.
+static constexpr AdvertisedHrModel ADVERTISED_HR_MODELS[] = {
+  {"CL806", "CL-806"},
+  {"HW706", "HW-706"},
+  {"HW806", "HW-806"}
+};
+
 struct SeenBleDevice {
   String address;
   String phase;
   String name;
   String id;
   String serial7;
+  String model;
   int rssi = 0;
   bool hrService = false;
-  bool cl806 = false;
+  bool advertisedHrModel = false;
   unsigned long lastSeen = 0;
   unsigned long lastLogged = 0;
 };
@@ -58,6 +72,17 @@ static size_t gSeenDeviceCount = 0;
 static int parseHrFromPayload(const uint8_t *data, size_t length) {
   if (data == nullptr || length < 2) return 0;
   const uint8_t flags = data[0];
+
+  // Bluetooth HR Measurement flags bits 1-2 report sensor contact when supported.
+  // If contact is supported and missing, do not treat the value as a live horse HR.
+#if BLE_REQUIRE_SENSOR_CONTACT_WHEN_SUPPORTED
+  const bool contactSupported = (flags & 0x04) != 0;
+  const bool contactDetected = (flags & 0x06) == 0x06;
+  if (contactSupported && !contactDetected) {
+    BLE_LOGV("BLE HR rejected: sensor contact not detected");
+    return 0;
+  }
+#endif
 
   if ((flags & 0x01) == 0) {
     return static_cast<int>(data[1]);
@@ -82,6 +107,19 @@ static bool isIdChar(char c) {
   return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
+static bool isSevenDigitSerial(const String &value) {
+  if (value.length() != 7) {
+    return false;
+  }
+  for (size_t i = 0; i < value.length(); i++) {
+    const char c = value.charAt(i);
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
 static std::string printableUpperText(const std::string &raw) {
   std::string text;
   text.reserve(raw.size());
@@ -103,6 +141,53 @@ static std::string printableUpperText(const std::string &raw) {
   return text;
 }
 
+static int advertisedHrModelCount() {
+  return sizeof(ADVERTISED_HR_MODELS) / sizeof(ADVERTISED_HR_MODELS[0]);
+}
+
+static const AdvertisedHrModel *findAdvertisedHrModelById(const String &value) {
+  for (int i = 0; i < advertisedHrModelCount(); i++) {
+    const AdvertisedHrModel &model = ADVERTISED_HR_MODELS[i];
+    const String compactPrefix = String(model.compactPrefix);
+    if (value.startsWith(compactPrefix + "-") && value.length() == 13) {
+      return &model;
+    }
+  }
+  return nullptr;
+}
+
+static const AdvertisedHrModel *findAdvertisedHrModelInText(const String &text, int &matchPos, bool &hyphenated) {
+  matchPos = -1;
+  hyphenated = false;
+  const AdvertisedHrModel *match = nullptr;
+
+  // Return the earliest known model in either compact or hyphenated form.
+  for (int i = 0; i < advertisedHrModelCount(); i++) {
+    const AdvertisedHrModel &model = ADVERTISED_HR_MODELS[i];
+    const int compactPos = text.indexOf(model.compactPrefix);
+    const int hyphenatedPos = text.indexOf(model.hyphenatedPrefix);
+
+    if (compactPos >= 0 && (matchPos < 0 || compactPos < matchPos)) {
+      matchPos = compactPos;
+      hyphenated = false;
+      match = &model;
+    }
+    if (hyphenatedPos >= 0 && (matchPos < 0 || hyphenatedPos < matchPos)) {
+      matchPos = hyphenatedPos;
+      hyphenated = true;
+      match = &model;
+    }
+  }
+
+  return match;
+}
+
+static bool looksLikeAdvertisedHrModel(const String &text) {
+  int matchPos = -1;
+  bool hyphenated = false;
+  return findAdvertisedHrModelInText(text, matchPos, hyphenated) != nullptr;
+}
+
 static bool isValidHrDeviceId(const String &value) {
   if (value.length() == 8) {
     for (size_t i = 0; i < value.length(); i++) {
@@ -113,16 +198,7 @@ static bool isValidHrDeviceId(const String &value) {
     return true;
   }
 
-  if (value.length() == 13 && value.startsWith("CL806-")) {
-    for (size_t i = 6; i < value.length(); i++) {
-      if (!isIdChar(value.charAt(i))) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  if (value.length() == 13 && value.startsWith("CL-806")) {
+  if (findAdvertisedHrModelById(value) != nullptr) {
     for (size_t i = 6; i < value.length(); i++) {
       if (!isIdChar(value.charAt(i))) {
         return false;
@@ -137,15 +213,24 @@ static bool isValidHrDeviceId(const String &value) {
 static String normalizeHrDeviceId(String value) {
   value.trim();
   value.toUpperCase();
-  if (value.startsWith("CL-806-") && value.length() == 14) {
-    value = "CL806-" + value.substring(7);
+
+  // Accept the same configured ID in a few common spellings.
+  for (int i = 0; i < advertisedHrModelCount(); i++) {
+    const AdvertisedHrModel &model = ADVERTISED_HR_MODELS[i];
+    const String compactPrefix = String(model.compactPrefix);
+    const String hyphenatedPrefix = String(model.hyphenatedPrefix);
+
+    if (value.startsWith(hyphenatedPrefix + "-") && value.length() == 14) {
+      value = compactPrefix + "-" + value.substring(7);
+    }
+    if (value.startsWith(hyphenatedPrefix) && value.length() == 13) {
+      value = compactPrefix + "-" + value.substring(6);
+    }
+    if (value.startsWith(compactPrefix) && !value.startsWith(compactPrefix + "-") && value.length() == 12) {
+      value = compactPrefix + "-" + value.substring(5);
+    }
   }
-  if (value.startsWith("CL-806") && value.length() == 13) {
-    value = "CL806-" + value.substring(6);
-  }
-  if (value.startsWith("CL806") && !value.startsWith("CL806-") && value.length() == 12) {
-    value = "CL806-" + value.substring(5);
-  }
+
   return isValidHrDeviceId(value) ? value : "";
 }
 
@@ -153,13 +238,17 @@ static String findHrIdToken(const std::string &raw, bool allowGeneric8Id) {
   const std::string cleaned = printableUpperText(raw);
   String text = String(cleaned.c_str());
 
-  int clPos = text.indexOf("CL-806");
-  if (clPos < 0) {
-    clPos = text.indexOf("CL806");
-  }
-  while (clPos >= 0) {
-    const int prefixLen = text.startsWith("CL-806", clPos) ? 6 : 5;
-    int digitPos = clPos + prefixLen;
+  int modelPos = -1;
+  int searchOffset = 0;
+  bool hyphenatedModel = false;
+  const AdvertisedHrModel *model = findAdvertisedHrModelInText(text, modelPos, hyphenatedModel);
+  while (model != nullptr && modelPos >= 0) {
+    const String compactPrefix = String(model->compactPrefix);
+    const int prefixLen = hyphenatedModel ? 6 : 5;
+    int digitPos = modelPos + prefixLen;
+
+    // Advertisement data can place separators between the model and serial.
+    // Skip punctuation and read the first 7-digit run after the model name.
     while (digitPos < text.length() && !(text.charAt(digitPos) >= '0' && text.charAt(digitPos) <= '9')) {
       digitPos++;
     }
@@ -174,11 +263,11 @@ static String findHrIdToken(const std::string &raw, bool allowGeneric8Id) {
       }
     }
     if (serial7.length() == 7) {
-      return "CL806-" + serial7;
+      return compactPrefix + "-" + serial7;
     }
 
     String candidate = "";
-    for (int i = clPos; i < text.length() && candidate.length() < 14; i++) {
+    for (int i = modelPos; i < text.length() && candidate.length() < 14; i++) {
       const char c = text.charAt(i);
       if (isIdChar(c) || c == '-') {
         candidate += c;
@@ -190,14 +279,12 @@ static String findHrIdToken(const std::string &raw, bool allowGeneric8Id) {
     if (candidate.length() > 0) {
       return candidate;
     }
-    const int nextHyphenated = text.indexOf("CL-806", clPos + 1);
-    const int nextCompact = text.indexOf("CL806", clPos + 1);
-    if (nextHyphenated < 0) {
-      clPos = nextCompact;
-    } else if (nextCompact < 0) {
-      clPos = nextHyphenated;
-    } else {
-      clPos = min(nextHyphenated, nextCompact);
+
+    searchOffset = modelPos + 1;
+    String rest = text.substring(searchOffset);
+    model = findAdvertisedHrModelInText(rest, modelPos, hyphenatedModel);
+    if (model != nullptr) {
+      modelPos += searchOffset;
     }
   }
 
@@ -239,12 +326,28 @@ static String findSevenDigitToken(const std::string &raw) {
   return "";
 }
 
-static String findCl806SerialToken(const std::string &raw) {
+static String findAdvertisedHrSerialToken(const std::string &raw) {
   const String id = findHrIdToken(raw, false);
-  if (id.startsWith("CL806-") && id.length() == 13) {
+  if (findAdvertisedHrModelById(id) != nullptr && id.length() == 13) {
     return id.substring(6);
   }
   return "";
+}
+
+static String findAdvertisedHrModelToken(const String &id, const String &name, const String &advText) {
+  const AdvertisedHrModel *model = findAdvertisedHrModelById(id);
+  if (model != nullptr) {
+    return String(model->compactPrefix);
+  }
+
+  int matchPos = -1;
+  bool hyphenated = false;
+  model = findAdvertisedHrModelInText(name, matchPos, hyphenated);
+  if (model == nullptr) {
+    model = findAdvertisedHrModelInText(advText, matchPos, hyphenated);
+  }
+
+  return model != nullptr ? String(model->compactPrefix) : "";
 }
 
 static String shortPrintableText(const std::string &raw, size_t maxLen) {
@@ -291,17 +394,18 @@ static void logSeenBleDevice(const String &address,
                              const String &name,
                              const String &seenId,
                              const String &seenSerial7,
+                             const String &seenModel,
                              int rssi,
                              bool advertisesHrService,
-                             bool looksCl806,
+                             bool looksAdvertisedHrModel,
                              bool connectable,
                              const char *phase,
                              const std::string &advText) {
-  const bool cl806Visible = looksCl806 || seenId.startsWith("CL806-");
-  if (cl806Visible) {
-    gLastCl806SeenMs = millis();
+  const bool advertisedHrVisible = looksAdvertisedHrModel || findAdvertisedHrModelById(seenId) != nullptr;
+  if (advertisedHrVisible) {
+    gLastAdvertisedHrSeenMs = millis();
   }
-  if (!cl806Visible) {
+  if (!advertisedHrVisible) {
     return;
   }
 
@@ -336,17 +440,19 @@ static void logSeenBleDevice(const String &address,
                        device.name != name ||
                        device.id != seenId ||
                        device.serial7 != seenSerial7 ||
+                       device.model != seenModel ||
                        device.hrService != advertisesHrService ||
-                       device.cl806 != looksCl806;
+                       device.advertisedHrModel != looksAdvertisedHrModel;
 
   device.address = address;
   device.phase = phase;
   device.name = name;
   device.id = seenId;
   device.serial7 = seenSerial7;
+  device.model = seenModel;
   device.rssi = rssi;
   device.hrService = advertisesHrService;
-  device.cl806 = looksCl806;
+  device.advertisedHrModel = looksAdvertisedHrModel;
   device.lastSeen = now;
 
   if (!changed && now - device.lastLogged < BLE_DEVICE_RELOG_MS) {
@@ -358,11 +464,12 @@ static void logSeenBleDevice(const String &address,
        " phase=" + String(phase) +
        " name=" + name +
        " id=" + seenId +
+       " model=" + seenModel +
        " serial7=" + seenSerial7 +
        " rssi=" + String(rssi) +
        " hrSvc=" + String(advertisesHrService ? "1" : "0") +
        " conn=" + String(connectable ? "1" : "0") +
-       " cl806=" + String(looksCl806 ? "1" : "0") +
+       " advHrModel=" + String(looksAdvertisedHrModel ? "1" : "0") +
        " adv=" + shortPrintableText(advText, 90));
 }
 
@@ -381,8 +488,8 @@ void setHrDeviceId(const String &deviceId) {
   gLastConnectAttempt = 0;
   gLastTargetSeenMs = 0;
   gLastTargetMatchLogMs = 0;
-  gLastCl806SeenMs = 0;
-  gLastCl806MissingDiag = 0;
+  gLastAdvertisedHrSeenMs = 0;
+  gLastAdvertisedHrMissingDiag = 0;
   gTargetMatchInfo = "";
 
   if (gBleClient != nullptr && gBleClient->isConnected()) {
@@ -410,38 +517,39 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
         BLE_LOGV("BLE name seen: " + seenName);
       }
       seenId = findHrIdToken(advertisedDevice->getName(), true);
-      seenSerial7 = findCl806SerialToken(advertisedDevice->getName());
+      seenSerial7 = findAdvertisedHrSerialToken(advertisedDevice->getName());
     }
 
     if (seenId.length() == 0) {
       seenId = findHrIdToken(advText, false);
     }
     if (seenSerial7.length() == 0) {
-      seenSerial7 = findCl806SerialToken(advText);
+      seenSerial7 = findAdvertisedHrSerialToken(advText);
     }
 
     String upperName = seenName;
     upperName.toUpperCase();
     String upperAdv = String(printableUpperText(advText).c_str());
+    const String seenModel = findAdvertisedHrModelToken(seenId, upperName, upperAdv);
 
     const bool looksPolar = upperName.startsWith("POLAR") || upperAdv.indexOf("POLAR") >= 0;
-    const bool looksCl806 = upperName.indexOf("CL806") >= 0 ||
-                            upperName.indexOf("CL-806") >= 0 ||
-                            upperAdv.indexOf("CL806") >= 0 ||
-                            upperAdv.indexOf("CL-806") >= 0;
+    const bool looksAdvertisedHrModel = looksLikeAdvertisedHrModel(upperName) ||
+                                        looksLikeAdvertisedHrModel(upperAdv);
     const bool advertisesHrService = advertisedDevice->isAdvertisingService(NimBLEUUID((uint16_t)0x180D));
     const bool connectable = advertisedDevice->isConnectable();
     const bool looksTarget = (seenId.length() > 0 && gHrDeviceId.length() > 0 && seenId == gHrDeviceId);
     const String address = String(advertisedDevice->getAddress().toString().c_str());
 
-    const bool targetIsCl806 = gHrDeviceId.startsWith("CL806-");
+    const bool targetIsAdvertisedHrModel = findAdvertisedHrModelById(gHrDeviceId) != nullptr;
     const bool targetIsPolarStyle = gHrDeviceId.length() == 8;
-    const bool candidateSameFamily = (targetIsCl806 && looksCl806) || (targetIsPolarStyle && looksPolar);
+    const bool candidateSameFamily = (targetIsAdvertisedHrModel && looksAdvertisedHrModel) ||
+                                     (targetIsPolarStyle && looksPolar);
 
     if ((looksTarget || candidateSameFamily) && millis() - gLastBleAnyDiag > 30000UL) {
       gLastBleAnyDiag = millis();
       LOGI("BLE adv candidate name=" + seenName +
            " id=" + seenId +
+           " model=" + seenModel +
            " serial7=" + seenSerial7 +
            " hrSvc=" + String(advertisesHrService ? "1" : "0") +
            " target=" + gHrDeviceId);
@@ -451,18 +559,19 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
                      seenName,
                      seenId,
                      seenSerial7,
+                     seenModel,
                      advertisedDevice->getRSSI(),
                      advertisesHrService,
-                     looksCl806,
+                     looksAdvertisedHrModel,
                      connectable,
                      phase,
                      advText);
 
-    const bool seenIsCl806 = seenId.startsWith("CL806-") || looksCl806;
+    const bool seenIsAdvertisedHrModel = findAdvertisedHrModelById(seenId) != nullptr || looksAdvertisedHrModel;
     const bool seenIsPolarStyle = seenId.length() == 8 || looksPolar;
 
     if (seenId.length() > 0 && gHrDeviceId.length() > 0 && seenId != gHrDeviceId &&
-        ((targetIsCl806 && seenIsCl806) || (targetIsPolarStyle && seenIsPolarStyle)) &&
+        ((targetIsAdvertisedHrModel && seenIsAdvertisedHrModel) || (targetIsPolarStyle && seenIsPolarStyle)) &&
         millis() - gLastBleDiag > 30000UL) {
       gLastBleDiag = millis();
       BLE_LOGV("BLE ID mismatch seen=" + seenId + " target=" + gHrDeviceId);
@@ -473,23 +582,26 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
       return;
     }
 
+    // The same serial can appear in the name, manufacturer/service data, or raw payload.
+    // For known advertisement-ID sensors, the 7-digit serial is enough for a match.
     const bool idInNameMatch = (hasTargetId && upperName.indexOf(gHrDeviceId) >= 0);
     const bool idInAdvMatch = (hasTargetId && upperAdv.indexOf(gHrDeviceId) >= 0);
-    const bool cl806SerialMatch = targetIsCl806 &&
-                                  looksCl806 &&
-                                  seenSerial7.length() == 7 &&
-                                  gHrDeviceId.endsWith(seenSerial7);
+    const bool advertisedHrSerialMatch = targetIsAdvertisedHrModel &&
+                                         looksAdvertisedHrModel &&
+                                         isSevenDigitSerial(seenSerial7) &&
+                                         gHrDeviceId.endsWith(seenSerial7);
     const bool idMatch = (hasTargetId && (seenId == gHrDeviceId ||
                                           idInNameMatch ||
                                           idInAdvMatch ||
-                                          cl806SerialMatch));
+                                          advertisedHrSerialMatch));
 
     if (!idMatch) {
-      if (targetIsCl806 && (looksCl806 || seenSerial7.length() == 7) &&
+      if (targetIsAdvertisedHrModel && (looksAdvertisedHrModel || isSevenDigitSerial(seenSerial7)) &&
           millis() - gLastBleDiag > 30000UL) {
         gLastBleDiag = millis();
-        BLE_LOGV("BLE CL806 not target name=" + seenName +
+        BLE_LOGV("BLE advertised HR sensor not target name=" + seenName +
                  " id=" + seenId +
+                 " model=" + seenModel +
                  " serial7=" + seenSerial7 +
                  " target=" + gHrDeviceId);
       }
@@ -507,8 +619,8 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     gLastTargetSeenMs = millis();
     if (millis() - gLastTargetMatchLogMs > 10000UL) {
       gLastTargetMatchLogMs = millis();
-      if (cl806SerialMatch) {
-        LOGI("BLE target match by CL806 serial: " + seenSerial7);
+      if (advertisedHrSerialMatch) {
+        LOGI("BLE target match by advertised HR serial: " + seenModel + "-" + seenSerial7);
       } else if (seenId == gHrDeviceId) {
         LOGI("BLE target match: " + seenId);
       } else if (seenId.length() == 8) {
@@ -522,6 +634,7 @@ class MyAdvertisedDeviceCallbacks : public NimBLEScanCallbacks {
     gTargetMatchInfo = "addr=" + address +
                        " name=" + seenName +
                        " id=" + seenId +
+                       " model=" + seenModel +
                        " serial7=" + seenSerial7 +
                        " hrSvc=" + String(advertisesHrService ? "1" : "0");
     gConnectRequested = true;
@@ -640,6 +753,7 @@ static void tryReadHrFromTarget() {
         }
       }
 
+#if BLE_ALLOW_HR_READ_FALLBACK
       if (pHRChar->canRead()) {
         for (int i = 0; i < 2 && newBpm <= 0; i++) {
           std::string value = pHRChar->readValue();
@@ -652,11 +766,13 @@ static void tryReadHrFromTarget() {
           delay(250);
         }
       }
+#endif
 
       if (newBpm > 0) {
         currentBPM = newBpm;
         gLastHrUpdateMs = millis();
       } else {
+        currentBPM = 0;
         LOGI("BLE HR characteristic found but no bpm yet");
       }
     } else {
@@ -744,11 +860,11 @@ void scanBLE() {
     BLE_LOGV("BLE waiting HR (no bpm yet)");
   }
 
-  if (gHrDeviceId.startsWith("CL806-") &&
-      millis() - gLastCl806SeenMs > 60000UL &&
-      millis() - gLastCl806MissingDiag > 60000UL) {
-    gLastCl806MissingDiag = millis();
-    LOGI("BLE CL806 target not visible by advertised ID: " + gHrDeviceId +
-         " (waiting for CL806 advertisement)");
+  if (findAdvertisedHrModelById(gHrDeviceId) != nullptr &&
+      millis() - gLastAdvertisedHrSeenMs > 60000UL &&
+      millis() - gLastAdvertisedHrMissingDiag > 60000UL) {
+    gLastAdvertisedHrMissingDiag = millis();
+    LOGI("BLE advertised HR target not visible by advertised ID: " + gHrDeviceId +
+         " (waiting for CL806/HW706/HW806 advertisement)");
   }
 }

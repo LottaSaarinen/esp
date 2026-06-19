@@ -1,6 +1,7 @@
 #include "lte.h"
 #include "config.h"
 #include "log.h"
+#include "utils.h"
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -18,12 +19,44 @@ static bool gHttpAuthHeaderSet = false;
 static int gLastPostHttpCode = 0;
 static int gLastConfigHttpCode = 0;
 static String gLastConfigErrorBody = "";
+static String gWifiSsid = WIFI_SSID;
+static String gWifiPassword = WIFI_PASSWORD;
 
 static constexpr size_t MAX_HTTP_READ_BYTES = HTTP_MAX_READ_BYTES;
 static unsigned long gLastNtpSyncAttempt = 0;
 
+void setWiFiCredentials(const String &ssid, const String &password) {
+  String nextSsid = ssid;
+  nextSsid.trim();
+
+  const bool changed = nextSsid != gWifiSsid || password != gWifiPassword;
+  gWifiSsid = nextSsid;
+  gWifiPassword = password;
+
+  if (changed) {
+    gWifiReady = false;
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.disconnect(false);
+    }
+    LOGI("WiFi credentials updated ssid=" + gWifiSsid +
+         " passwordSet=" + String(gWifiPassword.length() > 0 ? "1" : "0"));
+  }
+}
+
+bool hasConfiguredWiFi() {
+  return gWifiSsid.length() > 0;
+}
+
+bool isWiFiReady() {
+  return gWifiReady || WiFi.status() == WL_CONNECTED;
+}
+
+String getConfiguredWiFiSsid() {
+  return gWifiSsid;
+}
+
 static bool hasWifiCredentials() {
-  return String(WIFI_SSID).length() > 0;
+  return gWifiSsid.length() > 0;
 }
 
 static bool ensureWiFiConnected(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
@@ -37,9 +70,9 @@ static bool ensureWiFiConnected(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
     return true;
   }
 
-  LOGI("WiFi connecting to: " + String(WIFI_SSID));
+  LOGI("WiFi connecting to: " + gWifiSsid);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(gWifiSsid.c_str(), gWifiPassword.c_str());
 
   const unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
@@ -115,7 +148,7 @@ static String getConfigWiFi(const String &url) {
   gLastConfigHttpCode = httpCode;
   LOGI("[getDeviceConfig WiFi response]");
   LOGI("httpCode=" + String(httpCode));
-  LOGI(body);
+  LOGI(redactSensitiveJson(body));
 
   if (httpCode < 200 || httpCode >= 300) {
     gLastConfigErrorBody = body;
@@ -513,6 +546,9 @@ static void logGnssAtState() {
 
 bool initLTE() {
   const bool wifiOk = ensureWiFiConnected();
+  LOGI("Network init: wifiConfigured=" + String(hasConfiguredWiFi() ? "1" : "0") +
+       " wifiReady=" + String(wifiOk ? "1" : "0") +
+       " wifiSsid=" + getConfiguredWiFiSsid());
 
   pulsePwrKey();
 
@@ -840,17 +876,17 @@ String getConfig(const String &deviceId, const String &ownerUid, const String &e
     }
   }
 
-  LOGI("Config HTTPREAD raw: " + readRaw);
+  LOGI("Config HTTPREAD raw: " + redactSensitiveJson(readRaw));
   String response = parseHttpReadBody(readRaw);
   LOGI("[getDeviceConfig response]");
   LOGI("httpCode=" + String(httpCode));
-  LOGI(response);
+  LOGI(redactSensitiveJson(response));
   gLastConfigHttpCode = httpCode;
 
   if (httpCode < 200 || httpCode >= 300) {
     gLastConfigErrorBody = response;
     LOGI("Config HTTP status not OK: " + String(httpCode));
-    LOGI("Config HTTP body: " + response);
+    LOGI("Config HTTP body: " + redactSensitiveJson(response));
     return "";
   }
 

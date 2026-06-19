@@ -32,6 +32,9 @@ unsigned long lastConfigAttempt = 0;
 unsigned long lastSendFailure = 0;
 unsigned long lastGpsBatchSent = 0;
 unsigned long lastTimeSyncAttempt = 0;
+unsigned long lastSendDue = 0;
+unsigned long lastSendAttempt = 0;
+unsigned long lastSendSuccess = 0;
 
 Preferences prefs;
 bool lteReady = false;
@@ -49,13 +52,13 @@ static constexpr uint64_t MAX_VALID_EPOCH_MS = 2208988800000ULL;  // 2040-01-01T
 static bool gpsFilterInitialized = false;
 static double filteredLat = 0.0;
 static double filteredLon = 0.0;
+static unsigned long filteredGpsAt = 0;
 static constexpr double GPS_JITTER_FILTER_METERS = 4.0;
 static double pendingLat = 0.0;
 static double pendingLon = 0.0;
 static uint8_t pendingFixCount = 0;
 static constexpr double GPS_MOVE_CONFIRM_METERS = 45.0;
-static constexpr uint8_t GPS_MOVE_CONFIRM_COUNT = 2;
-static constexpr double GPS_FAST_MOVE_ACCEPT_METERS = 80.0;
+static constexpr uint8_t GPS_MOVE_CONFIRM_COUNT = 3;
 
 struct GpsTrackPoint {
   double lat;
@@ -92,6 +95,9 @@ struct TelemetrySampleBucket {
   unsigned long minuteBucket;
 };
 
+// Yhdistetyn samples-taulukon työpuskuri pidetään globaalina, ettei iso taulukko kaada loop-taskin stackia.
+static TelemetrySampleBucket telemetrySampleBuckets[TELEMETRY_BATCH_MAX_SAMPLES];
+
 static bool hasBufferedGpsTrack() {
   return gpsTrackCount > 0;
 }
@@ -101,13 +107,17 @@ static bool hasBufferedHrTrack() {
 }
 
 static void clearGpsTrackBuffer() {
+  // Tyhjennetään GPS-batch vasta onnistuneen lähetyksen jälkeen.
   gpsTrackCount = 0;
   gpsTrackOverflow = false;
 }
 
 static void clearHrTrackBuffer() {
+  // Tyhjennetään HR-batch vasta onnistuneen lähetyksen jälkeen.
+  // Samalla muistetaan nykyinen BPM, jotta seuraava sample otetaan vasta aidosta muutoksesta.
   hrTrackCount = 0;
   hrTrackOverflow = false;
+  lastBufferedBpm = currentBPM;
 }
 
 static bool getLatestBufferedGps(double &lat, double &lon) {
@@ -121,14 +131,24 @@ static bool getLatestBufferedGps(double &lat, double &lon) {
 }
 
 static void appendGpsTrackPoint(double lat, double lon) {
+  // Tallennetaan GPS-piste vain, jos se on hyväksytty suodattimien läpi ja liikkunut riittävästi.
   lastKnownGpsValid = true;
   lastKnownLat = lat;
   lastKnownLon = lon;
   lastKnownGpsAt = millis();
   const unsigned long now = millis();
+  if (gpsTrackCount == 0 && lastSent > 0 &&
+      distanceMeters(lat, lon, lastLat, lastLon) < GPS_TRACK_POINT_MIN_METERS) {
+    // Ei lisätä uutta GPS-samplea, jos edellisen onnistuneen lähetyksen sijaintiin on alle raja.
+    return;
+  }
 
   if (gpsTrackCount > 0) {
     GpsTrackPoint &lastPoint = gpsTrackBuffer[gpsTrackCount - 1];
+    if (distanceMeters(lat, lon, lastPoint.lat, lastPoint.lon) < GPS_TRACK_POINT_MIN_METERS) {
+      // Ei täytetä payloadia paikallaan värisevillä GPS-pisteillä.
+      return;
+    }
     if (now - lastPoint.recordedAt < TELEMETRY_SAMPLE_INTERVAL_MS) {
       lastPoint.lat = lat;
       lastPoint.lon = lon;
@@ -151,11 +171,17 @@ static void appendGpsTrackPoint(double lat, double lon) {
 }
 
 static void appendHrTrackPoint(int bpm) {
+  // Tallennetaan syke vain, kun arvo on kelvollinen ja muuttunut asetetun kynnyksen verran.
   if (bpm <= 0) {
     return;
   }
 
   const unsigned long now = millis();
+  if (lastBufferedBpm > 0 && abs(bpm - lastBufferedBpm) < HR_SAMPLE_CHANGE_THRESHOLD) {
+    // Pieni muutos jätetään pois, jotta batch ei täyty lähes samoista sykkeistä.
+    return;
+  }
+
   if (hrTrackCount > 0 && now - lastHrBufferedAt < HR_SAMPLE_MIN_INTERVAL_MS) {
     hrTrackBuffer[hrTrackCount - 1].bpm = bpm;
     lastBufferedBpm = bpm;
@@ -175,54 +201,6 @@ static void appendHrTrackPoint(int bpm) {
   hrTrackOverflow = true;
   hrTrackBuffer[hrTrackCount - 1].bpm = bpm;
   hrTrackBuffer[hrTrackCount - 1].recordedAt = now;
-}
-
-static String buildGpsTrackJson() {
-  if (gpsTrackCount == 0) {
-    return "[]";
-  }
-
-  const unsigned long batchBaseTime = gpsTrackBuffer[0].recordedAt;
-  String json = "[";
-
-  for (size_t i = 0; i < gpsTrackCount; i++) {
-    if (i > 0) {
-      json += ",";
-    }
-
-    json += "{";
-    json += "\"latitude\":" + String(gpsTrackBuffer[i].lat, 6);
-    json += ",\"longitude\":" + String(gpsTrackBuffer[i].lon, 6);
-    json += ",\"offsetMs\":" + String(gpsTrackBuffer[i].recordedAt - batchBaseTime);
-    json += "}";
-  }
-
-  json += "]";
-  return json;
-}
-
-static String buildHrTrackJson() {
-  if (hrTrackCount == 0) {
-    return "[]";
-  }
-
-  const unsigned long batchBaseTime = hrTrackBuffer[0].recordedAt;
-  String json = "[";
-
-  for (size_t i = 0; i < hrTrackCount; i++) {
-    if (i > 0) {
-      json += ",";
-    }
-
-    json += "{";
-    json += "\"hr\":" + String(hrTrackBuffer[i].bpm);
-    json += ",\"bpm\":" + String(hrTrackBuffer[i].bpm);
-    json += ",\"offsetMs\":" + String(hrTrackBuffer[i].recordedAt - batchBaseTime);
-    json += "}";
-  }
-
-  json += "]";
-  return json;
 }
 
 static String uint64ToString(uint64_t value) {
@@ -290,6 +268,21 @@ static uint64_t currentEpochMs() {
   return sampleEpochMs(millis());
 }
 
+static String ageSeconds(unsigned long timestampMs) {
+  if (timestampMs == 0) {
+    return "never";
+  }
+  return String((millis() - timestampMs) / 1000UL) + "s";
+}
+
+static unsigned long remainingMsSince(unsigned long sinceMs, unsigned long intervalMs) {
+  const unsigned long elapsed = sinceMs == 0 ? millis() : millis() - sinceMs;
+  if (elapsed >= intervalMs) {
+    return 0;
+  }
+  return intervalMs - elapsed;
+}
+
 static bool appendOptionalTimestamp(String &json, unsigned long recordedAt) {
   const uint64_t timestamp = sampleEpochMs(recordedAt);
   if (!isValidEpochMs(timestamp)) {
@@ -303,6 +296,8 @@ static bool appendOptionalTimestamp(String &json, unsigned long recordedAt) {
 static TelemetrySampleBucket *upsertTelemetryBucket(TelemetrySampleBucket *buckets,
                                                     size_t &bucketCount,
                                                     unsigned long recordedAt) {
+  // Sama 30 sekunnin aikaviipale voi sisältää sekä GPS:n että sykkeen.
+  // Tällä yhdistetään ne yhdeksi samples-alkioksi, jolloin appi saa saman ajan mittaukset yhdessä.
   const unsigned long minuteBucket = recordedAt / TELEMETRY_SAMPLE_INTERVAL_MS;
 
   for (size_t i = 0; i < bucketCount; i++) {
@@ -330,7 +325,9 @@ static TelemetrySampleBucket *upsertTelemetryBucket(TelemetrySampleBucket *bucke
 }
 
 static String buildTelemetrySamplesJson() {
-  TelemetrySampleBucket buckets[TELEMETRY_BATCH_MAX_SAMPLES];
+  // Rakentaa yhdistetyn samples-taulukon: [{timestamp, hr, bpm, latitude, longitude}, ...].
+  // GPS- ja HR-puskurit käydään aikajärjestyksessä ja samaan sample-hetkeen osuvat tiedot yhdistetään.
+  TelemetrySampleBucket *buckets = telemetrySampleBuckets;
   size_t bucketCount = 0;
   size_t gpsIndex = 0;
   size_t hrIndex = 0;
@@ -408,6 +405,34 @@ static String normalizedConfigValue(String value) {
   return value;
 }
 
+static String firstConfigString(const String &json,
+                                const String &key1,
+                                const String &key2,
+                                const String &key3 = "",
+                                const String &key4 = "") {
+  String value = normalizedConfigValue(jsonGetString(json, key1));
+  if (value.length() > 0) {
+    return value;
+  }
+
+  value = normalizedConfigValue(jsonGetString(json, key2));
+  if (value.length() > 0) {
+    return value;
+  }
+
+  if (key3.length() > 0) {
+    value = normalizedConfigValue(jsonGetString(json, key3));
+    if (value.length() > 0) {
+      return value;
+    }
+  }
+
+  if (key4.length() > 0) {
+    value = normalizedConfigValue(jsonGetString(json, key4));
+  }
+  return value;
+}
+
 static String normalizeServerURL(String url) {
   (void)url;
   return SERVER_URL;
@@ -415,6 +440,19 @@ static String normalizeServerURL(String url) {
 
 static bool isHrIdChar(char c) {
   return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool isAdvertisedHrDeviceId(const String &value, const char *compactPrefix) {
+  if (value.length() != 13 || !value.startsWith(String(compactPrefix) + "-")) {
+    return false;
+  }
+
+  for (size_t i = 6; i < value.length(); i++) {
+    if (!isHrIdChar(value.charAt(i))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool isValidHrDeviceId(const String &value) {
@@ -427,21 +465,10 @@ static bool isValidHrDeviceId(const String &value) {
     return true;
   }
 
-  if (value.length() == 13 && value.startsWith("CL-806")) {
-    for (size_t i = 6; i < value.length(); i++) {
-      if (!isHrIdChar(value.charAt(i))) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  if (value.length() == 13 && value.startsWith("CL806-")) {
-    for (size_t i = 6; i < value.length(); i++) {
-      if (!isHrIdChar(value.charAt(i))) {
-        return false;
-      }
-    }
+  // CL806/HW706/HW806 sensors are identified from BLE advertisements by serial.
+  if (isAdvertisedHrDeviceId(value, "CL806") ||
+      isAdvertisedHrDeviceId(value, "HW706") ||
+      isAdvertisedHrDeviceId(value, "HW806")) {
     return true;
   }
 
@@ -451,6 +478,7 @@ static bool isValidHrDeviceId(const String &value) {
 static String normalizeHrDeviceId(String value) {
   value = normalizedConfigValue(value);
   value.toUpperCase();
+  // Accept common user-entered spellings such as CL-8061234567 and HW8061234567.
   if (value.startsWith("CL-806-") && value.length() == 14) {
     value = "CL806-" + value.substring(7);
   }
@@ -459,6 +487,24 @@ static String normalizeHrDeviceId(String value) {
   }
   if (value.startsWith("CL806") && !value.startsWith("CL806-") && value.length() == 12) {
     value = "CL806-" + value.substring(5);
+  }
+  if (value.startsWith("HW-706-") && value.length() == 14) {
+    value = "HW706-" + value.substring(7);
+  }
+  if (value.startsWith("HW-706") && value.length() == 13) {
+    value = "HW706-" + value.substring(6);
+  }
+  if (value.startsWith("HW706") && !value.startsWith("HW706-") && value.length() == 12) {
+    value = "HW706-" + value.substring(5);
+  }
+  if (value.startsWith("HW-806-") && value.length() == 14) {
+    value = "HW806-" + value.substring(7);
+  }
+  if (value.startsWith("HW-806") && value.length() == 13) {
+    value = "HW806-" + value.substring(6);
+  }
+  if (value.startsWith("HW806") && !value.startsWith("HW806-") && value.length() == 12) {
+    value = "HW806-" + value.substring(5);
   }
   return isValidHrDeviceId(value) ? value : "";
 }
@@ -554,6 +600,8 @@ static bool applyConfig(const String &json) {
   const String responseEspDeviceId = normalizedConfigValue(jsonGetString(json, "espDeviceId"));
   const String configServerURL = normalizedConfigValue(jsonGetString(json, "serverURL"));
   const String configOwnerUid = normalizedConfigValue(jsonGetString(json, "ownerUid"));
+  const String configWifiSsid = firstConfigString(json, "wifiSsid", "wifiSSID", "WIFI_SSID");
+  const String configWifiPassword = firstConfigString(json, "wifiPassword", "wifi_password", "WIFI_PASSWORD", "wifiPass");
 
   if (responseEspDeviceId.length() == 0) {
     clearRuntimeConfig("config response missing espDeviceId");
@@ -599,6 +647,16 @@ static bool applyConfig(const String &json) {
 
   ownerUid = configOwnerUid;
   prefs.putString("ownerUid", configOwnerUid);
+
+  // WiFi is optional: LTE can still bootstrap config, then backend-provided WiFi
+  // can take over future config refreshes and telemetry posts.
+  if (configWifiSsid.length() > 0) {
+    prefs.putString("wifiSsid", configWifiSsid);
+    prefs.putString("wifiPassword", configWifiPassword);
+    setWiFiCredentials(configWifiSsid, configWifiPassword);
+    LOGI("Active WiFi SSID from config: " + configWifiSsid +
+         " passwordSet=" + String(configWifiPassword.length() > 0 ? "1" : "0"));
+  }
 
   LOGI("Active serverURL: " + serverURL);
   if (responseEspDeviceId.length() > 0) {
@@ -656,7 +714,7 @@ static bool refreshConfig(const String &reason) {
   }
 
   LOGI("Config response:");
-  LOGI(configJson);
+  LOGI(redactSensitiveJson(configJson));
   if (!applyConfig(configJson)) {
     LOGI("Config response rejected");
     return false;
@@ -784,10 +842,14 @@ static bool sendData(double lat, double lon, bool gpsOk) {
     payload += ",\"bpm\":" + String(currentBPM);
   }
   if (gpsOk || hasGpsTrack) {
+    // latitude/longitude kertoo viimeisimmän hyväksytyn sijainnin.
     payload += ",\"latitude\":" + String(lat, 6);
     payload += ",\"longitude\":" + String(lon, 6);
   }
-  payload += ",\"samples\":" + buildTelemetrySamplesJson();
+  const String samplesJson = buildTelemetrySamplesJson();
+
+  // samples yhdistää GPS:n ja sykkeen aikajärjestykseen samaan listaan.
+  payload += ",\"samples\":" + samplesJson;
 
   payload += "}";
 
@@ -899,6 +961,14 @@ void setup() {
     LOGI("Using ESP_HR_DEVICE_ID=" + activeHrId);
   }
 
+  const String storedWifiSsid = normalizedConfigValue(prefs.getString("wifiSsid", ""));
+  if (storedWifiSsid.length() > 0) {
+    const String storedWifiPassword = prefs.getString("wifiPassword", "");
+    setWiFiCredentials(storedWifiSsid, storedWifiPassword);
+    LOGI("Using stored WiFi SSID: " + storedWifiSsid +
+         " passwordSet=" + String(storedWifiPassword.length() > 0 ? "1" : "0"));
+  }
+
   if (ownerUid.length() > 0) {
     LOGI("Stored ownerUid: " + ownerUid);
   }
@@ -962,26 +1032,37 @@ void loop() {
   // GPS-jitterisuodatin:
   // hyväksytään rauhalliset muutokset, mutta yksittäinen isompi hyppy ei heti muuta
   // suodatettua sijaintia, jolloin turhat GPS-distance-triggerit vähenevät.
+  // GPS-sample lisätään puskuriin vasta, kun fixi on hyväksytty tämän suodattimen läpi.
   if (gpsOk) {
+    bool acceptGpsFix = true;
     if (!gpsFilterInitialized) {
       filteredLat = lat;
       filteredLon = lon;
+      filteredGpsAt = millis();
       gpsFilterInitialized = true;
       pendingFixCount = 0;
     } else {
       const double stepMeters = distanceMeters(lat, lon, filteredLat, filteredLon);
+      const unsigned long now = millis();
+      double elapsedSeconds = static_cast<double>(now - filteredGpsAt) / 1000.0;
+      if (elapsedSeconds < 1.0) {
+        elapsedSeconds = 1.0;
+      }
+      const double speedMps = stepMeters / elapsedSeconds;
       if (stepMeters <= GPS_JITTER_FILTER_METERS) {
+        // Pieni liike tulkitaan normaaliksi GPS-kohinaksi.
         filteredLat = lat;
         filteredLon = lon;
+        filteredGpsAt = now;
         pendingFixCount = 0;
-      } else if (stepMeters >= GPS_FAST_MOVE_ACCEPT_METERS) {
-        filteredLat = lat;
-        filteredLon = lon;
-        pendingLat = lat;
-        pendingLon = lon;
+      } else if (speedMps > GPS_MAX_SPEED_MPS) {
+        // Epärealistisen nopea hyppy hylätään kokonaan.
+        acceptGpsFix = false;
         pendingFixCount = 0;
-        LOGI("GPS filter: accepted fast move");
+        LOGI("GPS filter: rejected speed jump meters=" + String(stepMeters, 1) +
+             " speed=" + String(speedMps, 1));
       } else {
+        acceptGpsFix = false;
         // Isompi muutos hyväksytään vasta, kun useampi peräkkäinen mittaus
         // tukee samaa uutta sijaintialuetta. Tämä estää sisätilojen jitteriä,
         // mutta ei lukitse sijaintia pysyvästi vanhaan pisteeseen.
@@ -999,9 +1080,12 @@ void loop() {
         }
 
         if (pendingFixCount >= GPS_MOVE_CONFIRM_COUNT) {
+          // Useampi peräkkäinen mittaus vahvisti uuden sijainnin.
           filteredLat = pendingLat;
           filteredLon = pendingLon;
+          filteredGpsAt = now;
           pendingFixCount = 0;
+          acceptGpsFix = true;
           LOGI("GPS filter: accepted confirmed move");
         }
       }
@@ -1009,7 +1093,10 @@ void loop() {
 
     lat = filteredLat;
     lon = filteredLon;
-    appendGpsTrackPoint(lat, lon);
+    gpsOk = acceptGpsFix;
+    if (gpsOk) {
+      appendGpsTrackPoint(lat, lon);
+    }
   }
 
   if (currentBPM > 0) {
@@ -1023,14 +1110,15 @@ void loop() {
   bool reasonGpsDistance = false;
   bool reasonGpsBatchInterval = false;
   bool reasonGpsBatchFull = false;
-  bool reasonFirstHr = false;
   bool reasonHrChange = false;
   bool reasonHrBatchFull = false;
   bool reasonHrInterval = false;
   bool reasonHeartbeat = false;
 
   const bool hasMeasurement = gpsOk || currentBPM > 0 || hasBufferedHrTrack();
-  const bool activeBatchDue = lastSent == 0 || millis() - lastSent >= GPS_BATCH_SEND_INTERVAL_MS;
+  const bool activeBatchDue = (lastSent == 0)
+                                ? millis() >= GPS_BATCH_SEND_INTERVAL_MS
+                                : millis() - lastSent >= GPS_BATCH_SEND_INTERVAL_MS;
 
   if (millis() - lastDiagPrint > 10000UL) {
     lastDiagPrint = millis();
@@ -1046,10 +1134,20 @@ void loop() {
     }
 
     LOGI("Diag lte=" + String(lteReady ? "1" : "0") +
+         " wifiCfg=" + String(hasConfiguredWiFi() ? "1" : "0") +
+         " wifiReady=" + String(isWiFiReady() ? "1" : "0") +
+         " wifiSsid=" + getConfiguredWiFiSsid() +
          " gpsOk=" + String(gpsOk ? "1" : "0") +
          " lat=" + String(lat, 6) +
          " lon=" + String(lon, 6) +
          " bpm=" + String(currentBPM));
+    LOGI("Send timers: lastDueAgo=" + ageSeconds(lastSendDue) +
+         " lastAttemptAgo=" + ageSeconds(lastSendAttempt) +
+         " lastSuccessAgo=" + ageSeconds(lastSendSuccess) +
+         " nextBatchIn=" + String(remainingMsSince(lastSent, GPS_BATCH_SEND_INTERVAL_MS) / 1000UL) + "s" +
+         " nextHrIn=" + String(remainingMsSince(lastHrSent, HR_SEND_INTERVAL_MS) / 1000UL) + "s" +
+         " nextHeartbeatIn=" + String(remainingMsSince(lastSent, HEARTBEAT_INTERVAL) / 1000UL) + "s" +
+         " backoff=" + String(isSendBackoffActive() ? "1" : "0"));
   }
 
   if (activeBatchDue && gpsOk && distanceMeters(lat, lon, lastLat, lastLon) > GPS_IMMEDIATE_SEND_DISTANCE_METERS) {
@@ -1075,9 +1173,7 @@ void loop() {
   }
 
   if (lastBPM == 0 && currentBPM > 0) {
-    shouldSend = true;
-    eventTriggered = true;
-    reasonFirstHr = true;
+    // Ensimmäinen syke ei yksin laukaise lähetystä; normaali aikaväli hoitaa lähetyksen.
 
     // Estä "first HR value" -syyn toistuminen joka loopilla.
   }
@@ -1090,13 +1186,15 @@ void loop() {
   }
 
   if (currentBPM > 0 &&
-      (lastHrSent == 0 || millis() - lastHrSent >= HR_SEND_INTERVAL_MS)) {
+      ((lastHrSent == 0 && millis() >= HR_SEND_INTERVAL_MS) ||
+       (lastHrSent > 0 && millis() - lastHrSent >= HR_SEND_INTERVAL_MS))) {
     shouldSend = true;
     reasonHrInterval = true;
   }
 
   if (hasMeasurement) {
-    if (lastSent == 0 || millis() - lastSent > HEARTBEAT_INTERVAL) {
+    if ((lastSent == 0 && millis() >= HEARTBEAT_INTERVAL) ||
+        (lastSent > 0 && millis() - lastSent > HEARTBEAT_INTERVAL)) {
       shouldSend = true;
       heartbeatTriggered = true;
       reasonHeartbeat = true;
@@ -1105,13 +1203,20 @@ void loop() {
 
   if (!shouldSend && currentBPM > 0 && millis() - lastNoSendDiag > 10000UL) {
     lastNoSendDiag = millis();
+    const unsigned long hrWaitBaseMs = lastHrSent == 0 ? millis() : millis() - lastHrSent;
     LOGI("Send not due: bpm=" + String(currentBPM) +
          " lastBPM=" + String(lastBPM) +
          " hrSamples=" + String(hrTrackCount) +
-         " lastHrSentAgo=" + String(lastHrSent == 0 ? 0 : (millis() - lastHrSent) / 1000UL) + "s" +
+         " gpsSamples=" + String(gpsTrackCount) +
+         " hrWaitBase=" + String(lastHrSent == 0 ? "boot" : "lastSend") +
+         " hrWaitAgo=" + String(hrWaitBaseMs / 1000UL) + "s" +
          " hrInterval=" + String(HR_SEND_INTERVAL_MS / 1000UL) + "s" +
          " lte=" + String(lteReady ? "1" : "0") +
          " backoff=" + String(isSendBackoffActive() ? "1" : "0"));
+  }
+
+  if (shouldSend) {
+    lastSendDue = millis();
   }
 
   if (shouldSend && !lteReady) {
@@ -1141,9 +1246,6 @@ void loop() {
     if (reasonGpsBatchFull) {
       LOGI("Send reason: GPS batch buffer full");
     }
-    if (reasonFirstHr) {
-      LOGI("Send reason: first HR value");
-    }
     if (reasonHrChange) {
       LOGI("Send reason: HR change >= threshold");
     }
@@ -1157,6 +1259,11 @@ void loop() {
       LOGI("Send reason: heartbeat");
     }
 
+    lastSendAttempt = millis();
+    LOGI("Send attempt: lastSuccessAgo=" + ageSeconds(lastSendSuccess) +
+         " wifiCfg=" + String(hasConfiguredWiFi() ? "1" : "0") +
+         " wifiReady=" + String(isWiFiReady() ? "1" : "0") +
+         " lte=" + String(lteReady ? "1" : "0"));
     const bool sent = sendData(lat, lon, gpsOk);
     if (!sent) {
       delay(1000);
@@ -1175,6 +1282,7 @@ void loop() {
 
     lastBPM = currentBPM;
     lastSent = millis();
+    lastSendSuccess = lastSent;
     if (currentBPM > 0) {
       lastHrSent = millis();
     }

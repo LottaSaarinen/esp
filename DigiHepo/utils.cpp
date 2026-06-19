@@ -40,3 +40,42 @@ String jsonGetString(const String &json, const String &key) {
   }
   return json.substring(colon + 1, valueEnd);
 }
+
+static void redactJsonStringField(String &json, const String &key) {
+  const String token = "\"" + key + "\"";
+  int keyPos = json.indexOf(token);
+
+  while (keyPos >= 0) {
+    const int colon = json.indexOf(':', keyPos + token.length());
+    if (colon < 0) {
+      return;
+    }
+
+    int valueStart = colon + 1;
+    while (valueStart < json.length() && isspace(json[valueStart])) {
+      valueStart++;
+    }
+
+    if (valueStart >= json.length() || json[valueStart] != '"') {
+      keyPos = json.indexOf(token, valueStart);
+      continue;
+    }
+
+    const int contentStart = valueStart + 1;
+    const int valueEnd = json.indexOf('"', contentStart);
+    if (valueEnd < 0) {
+      return;
+    }
+
+    json = json.substring(0, contentStart) + "***" + json.substring(valueEnd);
+    keyPos = json.indexOf(token, contentStart + 3);
+  }
+}
+
+String redactSensitiveJson(String json) {
+  redactJsonStringField(json, "wifiPassword");
+  redactJsonStringField(json, "WIFI_PASSWORD");
+  redactJsonStringField(json, "wifi_password");
+  redactJsonStringField(json, "wifiPass");
+  return json;
+}

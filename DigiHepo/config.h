@@ -24,51 +24,57 @@
 #define CONFIG_URL "https://us-central1-gallopdata-cb4f7.cloudfunctions.net/getDeviceConfig"
 #define DISTANCE_THRESHOLD 20.0
 
+// Yksi paikka normaalille lahetysvalille.
+// 300000 ms = 5 min. GPS-, HR- ja heartbeat-lahetys kayttavat tata.
+#define TELEMETRY_SEND_INTERVAL_MS 1800000UL
+
 // Maksimimäärä telemetry-sampleja yhdessä batch-lähetyksessä.
-// Kun 30 samplea täyttyy, batch voidaan lähettää heti.
-#define TELEMETRY_BATCH_MAX_SAMPLES 20
+// Kun 200 samplea täyttyy, batch voidaan lähettää heti.
+#define TELEMETRY_BATCH_MAX_SAMPLES 200
 
 // Kuinka usein telemetry/GPS sample otetaan.
 // 30000 ms = 30 sekuntia.
-#define TELEMETRY_SAMPLE_INTERVAL_MS 30000UL
+#define TELEMETRY_SAMPLE_INTERVAL_MS 25000UL
 
 // GPS-piste tallennetaan vain jos edellisestä pisteestä
 // on liikuttu vähintään 20 metriä.
 // Estää turhan "paikallaan värinän".
 #define GPS_TRACK_POINT_MIN_METERS 20.0
 
-// GPS-batch lähetetään vähintään 10 minuutin välein,
+// GPS-batch lähetetään vähintään 30 minuutin välein,
 // vaikka max pisteitä ei olisi täynnä.
 // 600000 ms = 10 min.
-#define GPS_BATCH_SEND_INTERVAL_MS 600000UL
+#define GPS_BATCH_SEND_INTERVAL_MS TELEMETRY_SEND_INTERVAL_MS
+// 1800000UL
 
 // Maksimimäärä GPS-pisteitä yhdessä lähetyksessä.
-// Jos 15 pistettä täyttyy ennen 10 min aikaa,
+// Jos 100 pistettä täyttyy ennen 30 min aikaa,
 // lähetys voidaan tehdä heti.
-#define GPS_BATCH_MAX_POINTS 15
+#define GPS_BATCH_MAX_POINTS 100
 
-// Jos laite liikkuu vähintään 5 metriä,
+// Jos laite liikkuu vähintään 5 kilometriä,
 // voidaan tehdä välitön GPS-lähetys ilman batch-odotusta.
 // HUOM: tämä voi kasvattaa datankulutusta paljon,
 // jos toteutus oikeasti käyttää tätä triggeriä.
 #define GPS_IMMEDIATE_SEND_DISTANCE_METERS 5000
 
 // Maksimimäärä syke(HR)-pisteitä yhdessä batchissa.
-#define HR_BATCH_MAX_POINTS 15
+#define HR_BATCH_MAX_POINTS 100
 
 // Sykettä ei sampleta tätä useammin.
 // Käyttää samaa arvoa kuin telemetry sample interval.
 // = 30 sekuntia.
 #define HR_SAMPLE_MIN_INTERVAL_MS TELEMETRY_SAMPLE_INTERVAL_MS
 
-// Syke-data lähetetään vähintään 10 minuutin välein,
+// Syke-data lähetetään vähintään 30 minuutin välein,
 // vaikka muutoksia ei tapahtuisi.
-#define HR_SEND_INTERVAL_MS 600000UL
+#define HR_SEND_INTERVAL_MS TELEMETRY_SEND_INTERVAL_MS
+//1800000UL
 
 // Kuinka paljon sykkeen pitää muuttua,
 // jotta uusi HR-sample tallennetaan/lähetetään.
 // 0 = kaikki muutokset hyväksytään.
-#define HR_SAMPLE_CHANGE_THRESHOLD 7
+#define HR_SAMPLE_CHANGE_THRESHOLD 10
 
 // Syke nousu joka laukaisee datapaketin.Rice ylös change muutos
 //#define BPM_RISE_THRESHOLD 10
@@ -87,7 +93,8 @@
 // 600000 ms = 10 min
 //15min 900000
 //30 min 1800000
-#define HEARTBEAT_INTERVAL 600000UL
+#define HEARTBEAT_INTERVAL TELEMETRY_SEND_INTERVAL_MS
+ //1800000UL
 
 // Syke lähetetään vähintään tällä välillä, vaikka BPM ei muuttuisi paljon.
 
@@ -95,7 +102,7 @@
 #define GPS_MIN_SATS_USED 4
 
 // GPS maksimi HDOP. 8 on löysä
-#define GPS_MAX_HDOP 3.5
+#define GPS_MAX_HDOP 3.0
 
 // 0 = hyväksy vain laadullisesti varmennettu GNSS-fix.
 // 1 = salli myös CGPSINFO ilman GNSS-laatutietoa.
@@ -126,6 +133,14 @@
 #define TIME_SYNC_RETRY_INTERVAL_MS 60000UL
 
 #define BLE_SCAN_TIME_MS 5000UL
+
+// 0 = accept only live HR notifications.
+// 1 = also allow direct HR characteristic reads; some sensors may return cached old values.
+#define BLE_ALLOW_HR_READ_FALLBACK 0
+
+// Some Polar sensors do not report contact bits consistently in the standard HR packet.
+// Keep this off by default; stale/cached HR reads are blocked separately.
+#define BLE_REQUIRE_SENSOR_CONTACT_WHEN_SUPPORTED 0
 
 // 0 = vain tärkeimmät BLE-logit, 1 = verbose
 #define BLE_LOG_VERBOSE 0
@@ -176,7 +191,7 @@
 //
 // Nosta arvoa jos laitetta käytetään
 // moottoritiellä/junassa.
-//#define GPS_MAX_SPEED_MPS 17.0
+#define GPS_MAX_SPEED_MPS 17.0
 
 // Maksimi sallittu yksittäinen GPS-hyppy metreinä
 // lyhyessä ajassa.
